@@ -61,6 +61,45 @@
       <video id="camera-video" autoplay playsinline muted aria-hidden="true"></video>
       <canvas id="ar-canvas" aria-label="Augmented reality Blokus board overlay"></canvas>
 
+      <!-- Floating 5-Color Paint Brush Palette (Edit Mode) -->
+      <div id="edit-toolbar" class="edit-toolbar" role="toolbar" aria-label="Paint brush color" hidden>
+        <div class="brush-swatches">
+          <button type="button" class="brush-btn" data-brush="0" aria-pressed="false" aria-label="Erase">
+            <span class="swatch swatch-erase" aria-hidden="true"></span>
+            <span class="brush-label" data-i18n="brushErase">Erase</span>
+          </button>
+          <button type="button" class="brush-btn is-selected" data-brush="1" aria-pressed="true" aria-label="Blue">
+            <span class="swatch swatch-blue" aria-hidden="true"></span>
+          </button>
+          <button type="button" class="brush-btn" data-brush="2" aria-pressed="false" aria-label="Yellow">
+            <span class="swatch swatch-yellow" aria-hidden="true"></span>
+          </button>
+          <button type="button" class="brush-btn" data-brush="3" aria-pressed="false" aria-label="Red">
+            <span class="swatch swatch-red" aria-hidden="true"></span>
+          </button>
+          <button type="button" class="brush-btn" data-brush="4" aria-pressed="false" aria-label="Green">
+            <span class="swatch swatch-green" aria-hidden="true"></span>
+          </button>
+        </div>
+        <button type="button" id="btn-edit-done" class="toolbar-done-btn" data-i18n="editDone">Done</button>
+      </div>
+
+      <!-- Floating 5-Tap Color Calibration Banner -->
+      <div id="calib-banner" class="calib-banner" role="status" aria-live="polite" hidden>
+        <span id="calib-swatch" class="swatch swatch-erase" aria-hidden="true"></span>
+        <span id="calib-prompt" class="calib-prompt"></span>
+        <div class="calib-actions">
+          <button type="button" id="btn-calib-skip" class="toolbar-mini-btn" data-i18n="calibSkip">Skip</button>
+          <button type="button" id="btn-calib-cancel" class="toolbar-mini-btn" data-i18n="calibCancel">Cancel</button>
+        </div>
+      </div>
+
+      <!-- Floating Live Auto-Track Status Pill (Camera Mode) -->
+      <button type="button" id="track-pill" class="track-pill" hidden>
+        <span class="track-dot" aria-hidden="true"></span>
+        <span id="track-pill-label">Auto-Track · Finding board…</span>
+      </button>
+
       <div id="stage-toast" class="stage-toast" hidden role="status" aria-live="polite"></div>
 
       <!-- Compact Move Recommendation Card floating above dock -->
@@ -154,7 +193,7 @@
     </div>
   </dialog>
 
-  <!-- Native Modal Dialog: Camera, Source, Language & AI Settings -->
+  <!-- Native Modal Dialog: Camera, Source, Language, Mode & AI Settings -->
   <dialog id="settings-dialog" class="sheet-dialog" aria-labelledby="settings-dialog-title">
     <div class="dialog-header">
       <div>
@@ -176,6 +215,15 @@
           <button type="button" class="secondary-btn lang-opt" data-set-lang="en" role="radio" aria-checked="true">English</button>
           <button type="button" class="secondary-btn lang-opt" data-set-lang="ja" role="radio" aria-checked="false">日本語</button>
         </div>
+      </div>
+
+      <div class="setting-group">
+        <span class="setting-label" data-i18n="settingMode">Game Mode</span>
+        <div class="lang-segmented" role="radiogroup" aria-label="Game Mode">
+          <button type="button" class="secondary-btn mode-opt is-selected" data-set-mode="4p" role="radio" aria-checked="true" data-i18n="mode4p">4-Player FFA</button>
+          <button type="button" class="secondary-btn mode-opt" data-set-mode="2p" role="radio" aria-checked="false" data-i18n="mode2p">2-Player (2 Colors)</button>
+        </div>
+        <p id="mode-2p-hint" class="setting-hint" hidden></p>
       </div>
 
       <div class="setting-group">
@@ -208,6 +256,19 @@
       </div>
 
       <div class="setting-group">
+        <span class="setting-label" data-i18n="settingCalib">Color Calibration (Lab)</span>
+        <div class="lang-segmented">
+          <button type="button" id="btn-start-calib" class="secondary-btn" data-i18n="btnCalibrate">Calibrate Colors</button>
+          <button type="button" id="btn-reset-calib" class="secondary-btn" data-i18n="btnResetCalib">Reset Calibration</button>
+        </div>
+        <p id="calib-status" class="setting-hint" data-i18n="calibStatusDefault">Using automatic white-balance matching.</p>
+      </div>
+
+      <div class="setting-group">
+        <label class="toggle-row">
+          <input type="checkbox" id="chk-auto-track" checked>
+          <span data-i18n="chkAutoTrack">Auto-adjust 4 corners to follow the board in camera view</span>
+        </label>
         <label class="toggle-row">
           <input type="checkbox" id="chk-live-scan" checked>
           <span data-i18n="chkLiveScan">Continuous live AR scanning while camera is active</span>
@@ -221,6 +282,7 @@
       <div class="setting-group">
         <span class="setting-label" data-i18n="settingControls">Board Controls</span>
         <div class="source-row">
+          <button type="button" id="btn-auto-snap" class="secondary-btn" data-i18n="btnAutoSnap">Auto-Snap Board</button>
           <button type="button" id="btn-reset-quad" class="secondary-btn" data-i18n="btnResetQuad">Reset Quad</button>
           <button type="button" id="btn-clear-board" class="secondary-btn" data-i18n="btnClearBoard">Clear Board</button>
         </div>

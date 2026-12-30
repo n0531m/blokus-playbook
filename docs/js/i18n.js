@@ -16,6 +16,7 @@ export const DICT = {
 
     colorPickerAria: 'Choose your Blokus color',
     colors: ['Blue', 'Yellow', 'Red', 'Green'],
+    emptyName: 'Empty',
     playAs: (c) => `Play as ${c}`,
     settingsAria: 'Camera and calibration settings',
 
@@ -29,8 +30,19 @@ export const DICT = {
     dockEdit: 'Edit',
     dockPieces: 'Pieces',
 
+    // Edit Brush Toolbar
+    editBrushAria: 'Paint brush color',
+    brushErase: 'Erase',
+    editDone: 'Done',
+
+    // Calibration Banner
+    calibStepPrompt: (step, total, targetName) => `Tap 1 ${targetName} square (${step}/${total})`,
+    calibSkip: 'Skip',
+    calibCancel: 'Cancel',
+
     // Suggestion card
     applyBtn: 'Apply',
+    thinkingTag: 'Thinking…',
     moveTitle: (name, size) => `${name} · ${size} sq`,
     engineMcts: (sims, ms) => `RL-MCTS ${sims} (${ms}ms)`,
     engineMlp: (ms) => `RL-MLP (${ms}ms)`,
@@ -51,6 +63,10 @@ export const DICT = {
     settingsTitle: 'AR & Engine Settings',
     settingsSub: 'Align the 4 corner handles with the physical Blokus grid.',
     settingLanguage: 'Language / 言語',
+    settingMode: 'Game Mode',
+    mode4p: '4-Player FFA',
+    mode2p: '2-Player (2 Colors)',
+    mode2pHint: (pA, pB) => `Team Mode: protects partner color (${pA} + ${pB}).`,
     settingSource: 'Board Input Source',
     srcCamera: 'Rear Camera',
     srcPhoto: 'Upload Photo',
@@ -61,9 +77,19 @@ export const DICT = {
     optFast0: 'Instant RL-MLP (Live)',
     settingSat: 'Color Detection Sensitivity',
     settingSatHint: 'Lower if colored tiles look faded; raise if empty white squares are misread as colored.',
+    settingCalib: 'Color Calibration (Lab)',
+    btnCalibrate: 'Calibrate Colors',
+    btnResetCalib: 'Reset Calibration',
+    calibStatusDefault: 'Using automatic white-balance matching.',
+    calibStatusActive: 'Custom 5-color lighting profile active.',
+    chkAutoTrack: 'Auto-adjust 4 corners to follow the board in camera view',
     chkLiveScan: 'Continuous live AR scanning while camera is active',
     chkShowDots: 'Show detected cell color dots on grid',
+    trackLocked: 'Auto-Track · Locked',
+    trackSearching: 'Auto-Track · Finding board…',
+    trackManual: 'Manual · Tap to Auto-Track',
     settingControls: 'Board Controls',
+    btnAutoSnap: 'Auto-Snap Board',
     btnResetQuad: 'Reset Quad',
     btnClearBoard: 'Clear Board',
     linkPlaybook: 'Read Playbook',
@@ -71,14 +97,22 @@ export const DICT = {
 
     // Toasts
     toastInit: 'Tap Camera to scan a real board, or pick your color above.',
-    toastCameraHint: 'Drag the 4 corners onto the physical Blokus board.',
+    toastCameraHint: 'Point at the board — the 4 corners auto-adjust as you move. Drag any corner to fine-tune.',
     toastCameraUnavailable: 'Camera unavailable in this browser. Try Upload Photo or Demo Board.',
     toastCameraDenied: 'Camera permission denied or unavailable. Using Demo Board.',
-    toastFrozen: 'Frame locked with deep RL-MCTS suggestion. Tap Edit to tweak any cell.',
-    toastEditOn: 'Edit Mode: tap any square on the board to cycle its color.',
+    toastFrozen: 'Frame locked with deep RL-MCTS suggestion. Tap Edit to paint any cell.',
+    toastEditOn: 'Brush Edit: pick a color and tap or drag on the board.',
     toastEditOff: 'Exited Edit Mode.',
     toastApplied: (name, color) => `Applied ${name} for ${color}.`,
     toastPhotoHint: 'Align the 4 corners with the board in your photo.',
+    toastAutoSnapped: 'Board corners snapped automatically!',
+    toastAutoSnapFailed: 'Could not detect clear board edges. Drag the 4 corners manually.',
+    toastAutoSnapDemo: 'Auto-Snap works on a live camera frame or uploaded photo.',
+    toastTrackAutoOn: 'Auto-Track resumed — 4 corners will follow the board.',
+    toastTrackManual: 'Manual corner lock — tap the top badge anytime to resume Auto-Track.',
+    toastCalibNeedMedia: 'Start Camera or Upload a Photo first to calibrate lighting.',
+    toastCalibSaved: 'Custom color calibration saved!',
+    toastCalibReset: 'Reset to automatic color detection.',
     toastCleared: 'Board cleared.',
     toastAnomaly: (reason) => `Scan notice: ${reason}. Tap Edit to fix.`,
     toastWasmError: (msg) => `Failed to load WebAssembly engine: ${msg}`,
@@ -97,6 +131,7 @@ export const DICT = {
 
     colorPickerAria: '自分の色を選択',
     colors: ['青', '黄', '赤', '緑'],
+    emptyName: '空マス',
     playAs: (c) => `${c}でプレイ`,
     settingsAria: 'カメラとAI設定',
 
@@ -110,14 +145,25 @@ export const DICT = {
     dockEdit: '修正',
     dockPieces: 'ピース',
 
+    // Edit Brush Toolbar
+    editBrushAria: '塗りブラシの色',
+    brushErase: '消去',
+    editDone: '完了',
+
+    // Calibration Banner
+    calibStepPrompt: (step, total, targetName) => `${targetName} のマスを1つタップ (${step}/${total})`,
+    calibSkip: 'スキップ',
+    calibCancel: '中止',
+
     // Suggestion card
     applyBtn: '確定',
+    thinkingTag: '解析中…',
     moveTitle: (name, size) => `${name} · ${size}マス`,
     engineMcts: (sims, ms) => `RL-MCTS ${sims} (${ms}ms)`,
     engineMlp: (ms) => `RL-MLP (${ms}ms)`,
     moveStats: (legal, remSq) => `合法手 ${legal} · 残 ${remSq}マス`,
     noLegalTitle: (color) => `${color}の合法手がありません`,
-    noLegalHint: '4隅の枠や色感度を調整するか、「修正」から誤検出マスをタップしてください。',
+    noLegalHint: '4隅の枠や色感度を調整するか、「修正」から誤検出マスを塗り替えてください。',
     noLegalStats: '合法手 0',
     rankTab: (n, name) => (name ? `#${n} ${name}` : `#${n}`),
 
@@ -132,6 +178,10 @@ export const DICT = {
     settingsTitle: 'AR・AI設定',
     settingsSub: '4隅のハンドルを実物ボードの角に合わせてください。',
     settingLanguage: 'Language / 言語',
+    settingMode: '対戦モード',
+    mode4p: '4人戦',
+    mode2p: '2人戦 (各2色)',
+    mode2pHint: (pA, pB) => `チーム戦：味方の角（${pA}＋${pB}）を保護して解析します。`,
     settingSource: '盤面の入力ソース',
     srcCamera: '背面カメラ',
     srcPhoto: '写真を選択',
@@ -142,9 +192,19 @@ export const DICT = {
     optFast0: '高速 RL-MLP (ライブ)',
     settingSat: '色検出の感度',
     settingSatHint: '色が薄い場合は下げ、白マスが誤検出される場合は上げてください。',
+    settingCalib: '色キャリブレーション (Lab)',
+    btnCalibrate: '色を読み取る',
+    btnResetCalib: '初期化',
+    calibStatusDefault: '自動ホワイトバランスで判定中。',
+    calibStatusActive: '5色カスタム照明プロファイル適用中。',
+    chkAutoTrack: 'カメラ映像に合わせて4隅の枠を自動追尾する',
     chkLiveScan: 'カメラ起動中はライブARスキャンを継続',
     chkShowDots: '検出したマスの色ドットを表示',
+    trackLocked: '自動追尾 · ロック中',
+    trackSearching: '自動追尾 · ボード検出中…',
+    trackManual: '手動固定 · タップで自動追尾',
     settingControls: '盤面操作',
+    btnAutoSnap: '自動で枠を合わせる',
     btnResetQuad: '枠をリセット',
     btnClearBoard: '盤面をクリア',
     linkPlaybook: '攻略ガイドを見る',
@@ -152,14 +212,22 @@ export const DICT = {
 
     // Toasts
     toastInit: '「カメラ」で実物ボードを撮影するか、上で自分の色を選んでください。',
-    toastCameraHint: '4隅のハンドルをボードの角にドラッグして合わせてください。',
+    toastCameraHint: 'ボードに向けると4隅が自動で追従します。角をドラッグして微調整も可能です。',
     toastCameraUnavailable: 'このブラウザではカメラを利用できません。写真選択またはデモをお試しください。',
     toastCameraDenied: 'カメラ許可が拒否されたか利用できません。デモ盤面を表示します。',
-    toastFrozen: '映像を固定し高精度解析しました。「修正」でマスの微調整が可能です。',
-    toastEditOn: '修正モード：盤面のマスをタップして色を切り替えます。',
+    toastFrozen: '映像を固定し高精度解析しました。「修正」でマスの塗り替えが可能です。',
+    toastEditOn: 'ブラシ修正：色を選んでマスをタップまたはなぞってください。',
     toastEditOff: '修正モードを終了しました。',
     toastApplied: (name, color) => `${color}に ${name} を適用しました。`,
     toastPhotoHint: '写真内のボード4隅にハンドルを合わせてください。',
+    toastAutoSnapped: 'ボードの4隅を自動検出しました！',
+    toastAutoSnapFailed: 'ボードの境界が見つかりませんでした。手動で4隅を合わせてください。',
+    toastAutoSnapDemo: '自動検出はカメラ映像または写真モードで使用できます。',
+    toastTrackAutoOn: '自動追尾を再開しました — ボードに合わせて4隅が追従します。',
+    toastTrackManual: '手動固定に切り替えました — 上のバッジをタップで自動追尾を再開できます。',
+    toastCalibNeedMedia: '先に「カメラ」または「写真を選択」で盤面を表示してください。',
+    toastCalibSaved: 'カスタム色キャリブレーションを保存しました！',
+    toastCalibReset: '自動色判定に戻しました。',
     toastCleared: '盤面をクリアしました。',
     toastAnomaly: (reason) => `検出注意: ${reason}。「修正」から補正できます。`,
     toastWasmError: (msg) => `WebAssemblyエンジンの読み込みに失敗しました: ${msg}`,
@@ -171,7 +239,7 @@ export function detectInitialLang() {
     const saved = localStorage.getItem(STORAGE_KEY);
     if (saved === 'en' || saved === 'ja') return saved;
   } catch {
-    // Ignore storage access errors in private browsing
+    // Ignore storage access errors
   }
   const navLang = (navigator.language || '').toLowerCase();
   return navLang.startsWith('ja') ? 'ja' : 'en';
@@ -185,7 +253,6 @@ export function saveLang(lang) {
   }
 }
 
-// Translate deterministic reason strings emitted by compiled WASM coach
 export function translateReason(reason, lang) {
   if (lang !== 'ja') return reason;
   if (reason === 'Full clear +20 bonus') return '全ピース配置 +20ボーナス！';
@@ -203,7 +270,6 @@ export function translateReason(reason, lang) {
   return reason;
 }
 
-// Translate deterministic scan anomaly notices emitted by WASM
 export function translateAnomaly(reason, lang) {
   if (lang !== 'ja') return reason;
   let m;

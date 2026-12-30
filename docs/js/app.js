@@ -3,7 +3,11 @@ import {
   computeHomography,
   invert3x3,
   projectPoint,
+  rgbToLab,
+  sampleCellRgb,
   scanBoardFromImageData,
+  detectBoardQuad,
+  QuadTracker,
   TemporalGridStabilizer,
   renderSyntheticTabletop,
 } from './vision.js';
@@ -15,10 +19,24 @@ import {
   translateAnomaly,
 } from './i18n.js';
 
-// Conditionally polyfill Invoker Commands (commandfor/command) only when missing
+// Offline-safe local fallback for declarative dialog Invoker Commands (no CDN required)
 if (!('commandForElement' in HTMLButtonElement.prototype)) {
-  import('https://esm.run/invokers-polyfill').catch(() => {});
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[commandfor][command]');
+    if (!btn) return;
+    const target = document.getElementById(btn.getAttribute('commandfor'));
+    if (!target) return;
+    const cmd = btn.getAttribute('command');
+    if (cmd === 'show-modal' && typeof target.showModal === 'function') {
+      if (!target.open) target.showModal();
+    } else if (cmd === 'close' && typeof target.close === 'function') {
+      target.close();
+    }
+  });
 }
+
+const CALIB_STORAGE_KEY = 'blokus_ar_calib_v1';
+const MODE_STORAGE_KEY = 'blokus_ar_2p';
 
 const COLORS = [
   { id: 0, hex: '#2563eb', light: '#93c5fd', fill: 'rgba(37, 99, 235, 0.52)' },
@@ -36,6 +54,13 @@ const previewCtx = previewCanvas.getContext('2d');
 
 const statusBadge = document.getElementById('status-badge');
 const stageToast = document.getElementById('stage-toast');
+const editToolbar = document.getElementById('edit-toolbar');
+const calibBanner = document.getElementById('calib-banner');
+const calibSwatch = document.getElementById('calib-swatch');
+const calibPrompt = document.getElementById('calib-prompt');
+const trackPill = document.getElementById('track-pill');
+const trackPillLabel = document.getElementById('track-pill-label');
+
 const suggestionCard = document.getElementById('suggestion-card');
 const moveTitleEl = document.getElementById('move-title');
 const moveEngineTagEl = document.getElementById('move-engine-tag');
@@ -59,9 +84,12 @@ const settingsDialog = document.getElementById('settings-dialog');
 const piecesGridEl = document.getElementById('pieces-grid');
 const piecesSubtitleEl = document.getElementById('pieces-subtitle');
 
+const mode2pHintEl = document.getElementById('mode-2p-hint');
+const calibStatusEl = document.getElementById('calib-status');
 const aiModeSelect = document.getElementById('ai-mode-select');
 const satSlider = document.getElementById('sat-slider');
 const satValueEl = document.getElementById('sat-value');
+const chkAutoTrack = document.getElementById('chk-auto-track');
 const chkLiveScan = document.getElementById('chk-live-scan');
 const chkShowDots = document.getElementById('chk-show-dots');
 
@@ -69,10 +97,50 @@ const chkShowDots = document.getElementById('chk-show-dots');
 const sampleCanvas = document.createElement('canvas');
 const sampleCtx = sampleCanvas.getContext('2d', { willReadFrequently: true });
 
-// Application state
-let wasm = null;
-let gridPtr = 0;
+// Engine backend (Web Worker preferred; main-thread fallback)
+let worker = null;
+let mainWasm = null;
+let mainGridPtr = 0;
 let pieceCatalog = [];
+
+function loadSavedCalibration() {
+  try {
+    const raw = localStorage.getItem(CALIB_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length === 5 && parsed.every((p) => Array.isArray(p) && p.length === 3)) {
+      return parsed;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return null;
+}
+
+function saveCalibration(calib) {
+  try {
+    if (calib) localStorage.setItem(CALIB_STORAGE_KEY, JSON.stringify(calib));
+    else localStorage.removeItem(CALIB_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function loadSaved2P() {
+  try {
+    return localStorage.getItem(MODE_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function save2P(flag) {
+  try {
+    localStorage.setItem(MODE_STORAGE_KEY, flag ? '1' : '0');
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 const state = {
   lang: detectInitialLang(),
@@ -84,30 +152,43 @@ const state = {
   isFrozen: false,
   frozenCanvas: null,
   photoImage: null,
-  editMode: false,
 
+  editMode: false,
+  brushColor: 1,          // 0=Erase, 1=Blue, 2=Yellow, 3=Red, 4=Green
+  isPainting: false,
+  paintDirty: false,
+
+  calibrating: false,
+  calibStep: 0,           // 0=Empty, 1=Blue, 2=Yellow, 3=Red, 4=Green
+  calibDraft: [null, null, null, null, null],
+  calibration: loadSavedCalibration(),
+
+  twoPlayerMode: loadSaved2P(),
   activePlayer: 0,        // 0=Blue, 1=Yellow, 2=Red, 3=Green
   mctsSims: 96,
   satThreshold: 0.28,
   liveScanEnabled: true,
   showCellDots: true,
 
-  // Quad corners in CSS stage pixels [TL, TR, BR, BL]
+  // Tracked stage dimensions so resizeCanvas always rescales quad accurately
+  stageW: 0,
+  stageH: 0,
   quad: null,
   draggingCorner: -1,
 
-  // Current 20x20 grid (0=Empty, 1=Blue, 2=Yellow, 3=Red, 4=Green)
   grid: new Uint8Array(400),
   stabilizer: new TemporalGridStabilizer(5),
-
-  // Manual piece override bitmask per player (-1 = auto-detect from board)
   overrideMask: [-1, -1, -1, -1],
 
-  // Latest WASM coach response
   analysis: null,
   selectedRank: 0,
   lastScanTime: 0,
   toastTimer: null,
+
+  // Async worker request tracking
+  latestRequestId: 0,
+  isAnalyzing: false,
+  engineReady: false,
 };
 
 function t() {
@@ -138,10 +219,8 @@ function setStatus(statusKey, variant = '') {
 
 function syncDynamicLabels() {
   const tr = t();
-  // Status badge
   statusBadge.textContent = tr[state.statusKey] || state.statusKey;
 
-  // Dock button labels depend on current camera/freeze mode
   if (state.sourceMode === 'camera') {
     btnCameraLabel.textContent = tr.dockDemo;
     btnScanLabel.textContent = state.isFrozen ? tr.dockResumeLive : tr.dockFreezeDeep;
@@ -151,6 +230,59 @@ function syncDynamicLabels() {
   } else {
     btnCameraLabel.textContent = tr.dockCamera;
     btnScanLabel.textContent = tr.dockSuggest;
+  }
+
+  // Calibration status text
+  calibStatusEl.textContent = state.calibration ? tr.calibStatusActive : tr.calibStatusDefault;
+
+  // 2P mode buttons & partner hint
+  document.querySelectorAll('.mode-opt').forEach((btn) => {
+    const sel = (btn.dataset.setMode === '2p') === state.twoPlayerMode;
+    btn.classList.toggle('is-selected', sel);
+    btn.setAttribute('aria-checked', sel ? 'true' : 'false');
+  });
+  if (state.twoPlayerMode) {
+    const partner = state.activePlayer ^ 2;
+    mode2pHintEl.textContent = tr.mode2pHint(colorName(state.activePlayer), colorName(partner));
+    mode2pHintEl.hidden = false;
+  } else {
+    mode2pHintEl.hidden = true;
+  }
+
+  // Brush aria-labels
+  const brushNames = [tr.brushErase, ...tr.colors];
+  document.querySelectorAll('.brush-btn').forEach((btn) => {
+    const b = Number(btn.dataset.brush);
+    btn.setAttribute('aria-label', brushNames[b]);
+  });
+  editToolbar.setAttribute('aria-label', tr.editBrushAria);
+
+  if (state.calibrating) updateCalibBanner();
+  syncTrackPill();
+}
+
+function syncTrackPill() {
+  const show = (
+    state.sourceMode === 'camera' &&
+    !state.isFrozen &&
+    !state.editMode &&
+    !state.calibrating
+  );
+  trackPill.hidden = !show;
+  if (!show) return;
+
+  const tr = t();
+  const isManual = !state.autoTrackQuad || state.trackManualOverride;
+  const isLocked = !isManual && (state.trackStatus === 'locked' || state.trackStatus === 'holding');
+
+  trackPill.classList.toggle('is-locked', isLocked);
+  trackPill.classList.toggle('is-manual', isManual);
+  if (isManual) {
+    trackPillLabel.textContent = tr.trackManual;
+  } else if (isLocked) {
+    trackPillLabel.textContent = tr.trackLocked;
+  } else {
+    trackPillLabel.textContent = tr.trackSearching;
   }
 }
 
@@ -162,13 +294,11 @@ function applyLanguage(lang, persist = true) {
   document.documentElement.lang = state.lang;
   document.title = tr.pageTitle;
 
-  // Top bar language toggle & settings aria
   btnLang.textContent = tr.langToggleLabel;
   btnLang.setAttribute('aria-label', tr.langToggleAria);
   btnSettings.setAttribute('aria-label', tr.settingsAria);
   colorPickerEl.setAttribute('aria-label', tr.colorPickerAria);
 
-  // Color chip names & aria-labels
   document.querySelectorAll('.color-chip').forEach((btn) => {
     const id = Number(btn.dataset.color);
     const cname = tr.colors[id];
@@ -177,7 +307,6 @@ function applyLanguage(lang, persist = true) {
     if (lbl) lbl.textContent = cname;
   });
 
-  // All declarative data-i18n elements
   document.querySelectorAll('[data-i18n]').forEach((el) => {
     const key = el.dataset.i18n;
     if (typeof tr[key] === 'string') {
@@ -185,7 +314,6 @@ function applyLanguage(lang, persist = true) {
     }
   });
 
-  // Settings segmented language buttons
   document.querySelectorAll('.lang-opt').forEach((btn) => {
     const sel = btn.dataset.setLang === state.lang;
     btn.classList.toggle('is-selected', sel);
@@ -198,10 +326,9 @@ function applyLanguage(lang, persist = true) {
   if (piecesDialog.open) renderPiecesModal();
 }
 
-// Compute default centered square quad inside current stage size
 function makeDefaultQuad(w, h) {
-  const topPad = 18;
-  const botReserve = suggestionCard.hidden ? 24 : 138;
+  const topPad = 56;
+  const botReserve = 188;
   const availH = Math.max(180, h - topPad - botReserve);
   const side = Math.min(w * 0.84, availH * 0.90);
   const cx = w * 0.5;
@@ -215,11 +342,12 @@ function makeDefaultQuad(w, h) {
   ];
 }
 
+// Track previous stage size explicitly so quad rescales reliably on URL-bar hide/show & rotation
 function resizeCanvas() {
   const rect = canvas.parentElement.getBoundingClientRect();
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const oldW = canvas.clientWidth || rect.width;
-  const oldH = canvas.clientHeight || rect.height;
+  const oldW = state.stageW;
+  const oldH = state.stageH;
 
   canvas.width = Math.max(1, Math.round(rect.width * dpr));
   canvas.height = Math.max(1, Math.round(rect.height * dpr));
@@ -227,11 +355,17 @@ function resizeCanvas() {
 
   if (!state.quad) {
     state.quad = makeDefaultQuad(rect.width, rect.height);
-  } else if (oldW > 0 && oldH > 0 && (oldW !== rect.width || oldH !== rect.height)) {
+  } else if (oldW > 0 && oldH > 0 && (Math.abs(oldW - rect.width) > 0.5 || Math.abs(oldH - rect.height) > 0.5)) {
     const sx = rect.width / oldW;
     const sy = rect.height / oldH;
-    state.quad = state.quad.map((pt) => ({ x: pt.x * sx, y: pt.y * sy }));
+    state.quad = state.quad.map((pt) => ({
+      x: Math.max(8, Math.min(rect.width - 8, pt.x * sx)),
+      y: Math.max(8, Math.min(rect.height - 8, pt.y * sy)),
+    }));
   }
+
+  state.stageW = rect.width;
+  state.stageH = rect.height;
 }
 
 function getCoverRect(srcW, srcH, dstW, dstH) {
@@ -252,28 +386,173 @@ function getCoverRect(srcW, srcH, dstW, dstH) {
   return { ox, oy, drawW, drawH };
 }
 
-// Call the compiled WebAssembly RL+MCTS engine
-function runWasmAnalysis(useDeepSearch = true) {
-  if (!wasm) return;
-  wasm.HEAPU8.set(state.grid, gridPtr);
+function getActiveMediaInfo() {
+  let srcEl = null;
+  let srcW = 0, srcH = 0;
+  if (state.sourceMode === 'camera') {
+    if (state.isFrozen && state.frozenCanvas) {
+      srcEl = state.frozenCanvas;
+      srcW = srcEl.width;
+      srcH = srcEl.height;
+    } else if (video.readyState >= 2 && video.videoWidth > 0) {
+      srcEl = video;
+      srcW = video.videoWidth;
+      srcH = video.videoHeight;
+    }
+  } else if (state.sourceMode === 'photo' && state.photoImage) {
+    srcEl = state.photoImage;
+    srcW = srcEl.naturalWidth || srcEl.width;
+    srcH = srcEl.naturalHeight || srcEl.height;
+  }
+  if (!srcEl || !srcW || !srcH) return null;
+  return { srcEl, srcW, srcH };
+}
 
+function drawMediaToSampleCanvas(maxDim = 640) {
+  const info = getActiveMediaInfo();
+  if (!info) return null;
+  const scale = Math.min(1, maxDim / Math.max(info.srcW, info.srcH));
+  const sw = Math.max(1, Math.round(info.srcW * scale));
+  const sh = Math.max(1, Math.round(info.srcH * scale));
+  if (sampleCanvas.width !== sw || sampleCanvas.height !== sh) {
+    sampleCanvas.width = sw;
+    sampleCanvas.height = sh;
+  }
+  sampleCtx.drawImage(info.srcEl, 0, 0, sw, sh);
+  const imgData = sampleCtx.getImageData(0, 0, sw, sh);
+  const cover = getCoverRect(info.srcW, info.srcH, state.stageW || canvas.clientWidth, state.stageH || canvas.clientHeight);
+  return { imgData, sw, sh, cover };
+}
+
+function imageQuadToStage(imgQuad, sw, sh, cover) {
+  const stageW = state.stageW || canvas.clientWidth;
+  const stageH = state.stageH || canvas.clientHeight;
+  return imgQuad.map((pt) => ({
+    x: Math.max(8, Math.min(stageW - 8, cover.ox + (pt.x / sw) * cover.drawW)),
+    y: Math.max(8, Math.min(stageH - 8, cover.oy + (pt.y / sh) * cover.drawH)),
+  }));
+}
+
+function scanActiveMediaFrame(stabilize = false) {
+  if (!state.quad) return false;
+  const sampled = drawMediaToSampleCanvas(640);
+  if (!sampled) return false;
+  const { imgData, sw, sh, cover } = sampled;
+
+  const imgQuad = state.quad.map((pt) => ({
+    x: ((pt.x - cover.ox) / cover.drawW) * sw,
+    y: ((pt.y - cover.oy) / cover.drawH) * sh,
+  }));
+  const H = computeHomography(imgQuad);
+  if (!H) return false;
+
+  const scanned = scanBoardFromImageData(imgData, H, state.satThreshold, state.calibration);
+  state.grid = stabilize ? state.stabilizer.push(scanned) : scanned;
+  return true;
+}
+
+// Continuous ~9Hz handheld board-corner tracker for live camera view
+function updateLiveAutoTrack() {
+  const sampled = drawMediaToSampleCanvas(320);
+  if (!sampled) return;
+  const { imgData, sw, sh, cover } = sampled;
+  const stageW = state.stageW || canvas.clientWidth;
+
+  const detected = detectBoardQuad(imgData);
+  const stageDetected = detected ? imageQuadToStage(detected, sw, sh, cover) : null;
+  const res = state.quadTracker.update(stageDetected, state.quad, stageW);
+
+  if (res.quad) {
+    state.quad = res.quad;
+  }
+  if (res.movedPx > 12) {
+    state.stabilizer.reset();
+  }
+  if (state.trackStatus !== res.status) {
+    state.trackStatus = res.status;
+    syncTrackPill();
+  }
+}
+
+function autoSnapBoardQuad(silentIfFail = false) {
+  if (state.sourceMode === 'demo') {
+    if (!silentIfFail) showToast(t().toastAutoSnapDemo, false, 3000);
+    return false;
+  }
+  const sampled = drawMediaToSampleCanvas(480);
+  if (!sampled) return false;
+  const { imgData, sw, sh, cover } = sampled;
+
+  const detected = detectBoardQuad(imgData);
+  if (!detected) {
+    if (!silentIfFail) showToast(t().toastAutoSnapFailed, true, 3500);
+    return false;
+  }
+
+  state.quad = imageQuadToStage(detected, sw, sh, cover);
+  state.trackManualOverride = false;
+  state.quadTracker.reset();
+  state.quadTracker.locked = true;
+  state.quadTracker.consecutiveLocks = 2;
+  state.trackStatus = 'locked';
+  syncTrackPill();
+  state.stabilizer.reset();
+  if (scanActiveMediaFrame(false)) requestAnalysis(true);
+  showToast(t().toastAutoSnapped, false, 2800);
+  return true;
+}
+
+// Dispatch analysis to Web Worker (non-blocking) or main-thread fallback
+function requestAnalysis(useDeepSearch = true) {
+  if (!state.engineReady) return;
   const sims = useDeepSearch ? state.mctsSims : 0;
   const ovMask = state.overrideMask[state.activePlayer];
-  const t0 = performance.now();
-  wasm._analyze_board(state.activePlayer, sims, ovMask, -1);
-  const elapsed = Math.round(performance.now() - t0);
+  const reqId = ++state.latestRequestId;
 
-  const ptr = wasm._get_result_ptr();
-  const jsonStr = wasm.UTF8ToString(ptr);
-  const data = JSON.parse(jsonStr);
+  if (useDeepSearch && sims > 0) {
+    moveEngineTagEl.textContent = t().thinkingTag;
+  }
+
+  if (worker) {
+    state.isAnalyzing = true;
+    const gridCopy = new Uint8Array(state.grid);
+    worker.postMessage(
+      {
+        type: 'analyze',
+        requestId: reqId,
+        grid: gridCopy,
+        activePlayer: state.activePlayer,
+        mctsSims: sims,
+        overrideMask: ovMask,
+        startCorner: -1,
+        twoPlayerMode: state.twoPlayerMode,
+      },
+      [gridCopy.buffer],
+    );
+    return;
+  }
+
+  // Main-thread fallback
+  if (!mainWasm) return;
+  mainWasm.HEAPU8.set(state.grid, mainGridPtr);
+  const t0 = performance.now();
+  mainWasm._analyze_board(state.activePlayer, sims, ovMask, -1, state.twoPlayerMode ? 1 : 0);
+  const elapsed = Math.round(performance.now() - t0);
+  const data = JSON.parse(mainWasm.UTF8ToString(mainWasm._get_result_ptr()));
   data.elapsedMs = elapsed;
+  handleAnalysisResult(reqId, data);
+}
+
+function handleAnalysisResult(reqId, data) {
+  if (reqId !== state.latestRequestId) return;
+  state.isAnalyzing = false;
   state.analysis = data;
   state.selectedRank = 0;
 
   updateSuggestionUI();
   updatePiecesBadge();
 
-  if (data.anomalies && data.anomalies.length > 0 && !state.editMode) {
+  if (data.anomalies && data.anomalies.length > 0 && !state.editMode && !state.calibrating) {
     const first = data.anomalies[0];
     const msg = translateAnomaly(first.reason, state.lang);
     showToast(t().toastAnomaly(msg), true, 3800);
@@ -365,54 +644,82 @@ function updateSuggestionUI() {
   });
 }
 
-// Scan current camera/photo frame into state.grid using the 3x3 homography
-function scanActiveMediaFrame(stabilize = false) {
-  let srcEl = null;
-  let srcW = 0, srcH = 0;
+// 5-Color Brush selection helpers
+function setBrushColor(brushVal) {
+  state.brushColor = brushVal;
+  document.querySelectorAll('.brush-btn').forEach((btn) => {
+    const sel = Number(btn.dataset.brush) === brushVal;
+    btn.classList.toggle('is-selected', sel);
+    btn.setAttribute('aria-pressed', sel ? 'true' : 'false');
+  });
+}
 
-  if (state.sourceMode === 'camera') {
-    if (state.isFrozen && state.frozenCanvas) {
-      srcEl = state.frozenCanvas;
-      srcW = srcEl.width;
-      srcH = srcEl.height;
-    } else if (video.readyState >= 2 && video.videoWidth > 0) {
-      srcEl = video;
-      srcW = video.videoWidth;
-      srcH = video.videoHeight;
+function setEditMode(enabled) {
+  if (enabled && state.calibrating) stopCalibration(false);
+  state.editMode = enabled;
+  editToolbar.hidden = !enabled;
+  btnEdit.classList.toggle('is-active', enabled);
+  btnEdit.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+  if (enabled) {
+    setBrushColor(state.activePlayer + 1);
+    if (state.sourceMode === 'camera' && !state.isFrozen) freezeCameraFrame();
+    showToast(t().toastEditOn, false, 3000);
+  } else {
+    showToast(t().toastEditOff, false, 1600);
+  }
+  syncTrackPill();
+}
+
+// 5-Tap Lab Color Calibration helpers
+function updateCalibBanner() {
+  const tr = t();
+  const names = [tr.emptyName, ...tr.colors];
+  const swatchClasses = ['swatch-erase', 'swatch-blue', 'swatch-yellow', 'swatch-red', 'swatch-green'];
+  calibSwatch.className = `swatch ${swatchClasses[state.calibStep]}`;
+  calibPrompt.textContent = tr.calibStepPrompt(state.calibStep + 1, 5, names[state.calibStep]);
+}
+
+function startCalibration() {
+  if (state.sourceMode === 'demo') {
+    showToast(t().toastCalibNeedMedia, true, 3500);
+    return;
+  }
+  if (state.editMode) setEditMode(false);
+  if (state.sourceMode === 'camera' && !state.isFrozen) freezeCameraFrame();
+  state.calibrating = true;
+  state.calibStep = 0;
+  state.calibDraft = [null, null, null, null, null];
+  calibBanner.hidden = false;
+  updateCalibBanner();
+  syncTrackPill();
+}
+
+function stopCalibration(saveResult) {
+  state.calibrating = false;
+  calibBanner.hidden = true;
+  if (saveResult) {
+    // Only persist if all 5 prototypes captured; otherwise fall back to existing or default
+    if (state.calibDraft.every((x) => Array.isArray(x))) {
+      state.calibration = state.calibDraft;
+      saveCalibration(state.calibration);
+      if (scanActiveMediaFrame(false)) requestAnalysis(true);
+      showToast(t().toastCalibSaved, false, 3000);
+    } else if (state.calibDraft[0] && state.calibDraft.filter(Boolean).length >= 3) {
+      // Fill skipped steps with canonical Blokus Lab defaults
+      const defaults = [
+        [92, 0, 0],
+        [45, 10, -52],
+        [80, -4, 72],
+        [48, 62, 34],
+        [56, -48, 32],
+      ];
+      state.calibration = state.calibDraft.map((p, i) => p || defaults[i]);
+      saveCalibration(state.calibration);
+      if (scanActiveMediaFrame(false)) requestAnalysis(true);
+      showToast(t().toastCalibSaved, false, 3000);
     }
-  } else if (state.sourceMode === 'photo' && state.photoImage) {
-    srcEl = state.photoImage;
-    srcW = srcEl.naturalWidth || srcEl.width;
-    srcH = srcEl.naturalHeight || srcEl.height;
   }
-
-  if (!srcEl || !srcW || !srcH || !state.quad) return false;
-
-  const stageW = canvas.clientWidth;
-  const stageH = canvas.clientHeight;
-  const cover = getCoverRect(srcW, srcH, stageW, stageH);
-
-  const scale = Math.min(1, 640 / Math.max(srcW, srcH));
-  const sw = Math.max(1, Math.round(srcW * scale));
-  const sh = Math.max(1, Math.round(srcH * scale));
-  if (sampleCanvas.width !== sw || sampleCanvas.height !== sh) {
-    sampleCanvas.width = sw;
-    sampleCanvas.height = sh;
-  }
-  sampleCtx.drawImage(srcEl, 0, 0, sw, sh);
-
-  const imgQuad = state.quad.map((pt) => ({
-    x: ((pt.x - cover.ox) / cover.drawW) * sw,
-    y: ((pt.y - cover.oy) / cover.drawH) * sh,
-  }));
-
-  const H = computeHomography(imgQuad);
-  if (!H) return false;
-
-  const imgData = sampleCtx.getImageData(0, 0, sw, sh);
-  const scanned = scanBoardFromImageData(imgData, H, state.satThreshold);
-  state.grid = stabilize ? state.stabilizer.push(scanned) : scanned;
-  return true;
+  syncDynamicLabels();
 }
 
 async function startCamera() {
@@ -436,10 +743,13 @@ async function startCamera() {
     state.sourceMode = 'camera';
     state.isFrozen = false;
     state.frozenCanvas = null;
+    state.trackManualOverride = false;
+    state.trackStatus = 'searching';
+    state.quadTracker.reset();
     state.stabilizer.reset();
     setStatus('statusLive', 'is-live');
     syncDynamicLabels();
-    showToast(t().toastCameraHint, false, 4000);
+    showToast(t().toastCameraHint, false, 4500);
   } catch {
     showToast(t().toastCameraDenied, true, 4500);
   }
@@ -464,13 +774,15 @@ function freezeCameraFrame() {
   setStatus('statusFrozen', 'is-frozen');
   syncDynamicLabels();
   scanActiveMediaFrame(false);
-  runWasmAnalysis(true);
-  showToast(t().toastFrozen, false, 3500);
+  requestAnalysis(true);
+  showToast(t().toastFrozen, false, 3200);
 }
 
 function resumeLiveCamera() {
   state.isFrozen = false;
   state.frozenCanvas = null;
+  state.quadTracker.reset();
+  state.trackStatus = state.trackManualOverride ? 'manual' : 'searching';
   state.stabilizer.reset();
   setStatus('statusLive', 'is-live');
   syncDynamicLabels();
@@ -478,6 +790,7 @@ function resumeLiveCamera() {
 
 function switchToDemoMode() {
   stopCamera();
+  if (state.calibrating) stopCalibration(false);
   state.sourceMode = 'demo';
   state.isFrozen = false;
   state.frozenCanvas = null;
@@ -485,20 +798,22 @@ function switchToDemoMode() {
   setStatus('statusDemo');
   syncDynamicLabels();
 
-  if (wasm) {
-    wasm._load_demo_board();
-    state.grid = new Uint8Array(wasm.HEAPU8.subarray(gridPtr, gridPtr + 400));
-    runWasmAnalysis(true);
+  if (worker) {
+    worker.postMessage({ type: 'load_demo', requestId: state.latestRequestId });
+  } else if (mainWasm) {
+    mainWasm._load_demo_board();
+    state.grid = new Uint8Array(mainWasm.HEAPU8.subarray(mainGridPtr, mainGridPtr + 400));
+    requestAnalysis(true);
   }
 }
 
-// Render the full AR frame
+// Render the full AR frame (60fps non-blocking)
 function renderLoop(ts) {
   requestAnimationFrame(renderLoop);
   if (document.hidden) return;
 
-  const w = canvas.clientWidth;
-  const h = canvas.clientHeight;
+  const w = state.stageW || canvas.clientWidth;
+  const h = state.stageH || canvas.clientHeight;
   if (w === 0 || h === 0 || !state.quad) return;
 
   ctx.clearRect(0, 0, w, h);
@@ -511,11 +826,20 @@ function renderLoop(ts) {
       const cover = getCoverRect(sw, sh, w, h);
       ctx.drawImage(srcEl, cover.ox, cover.oy, cover.drawW, cover.drawH);
     }
-    if (!state.isFrozen && !state.editMode && state.draggingCorner === -1 && state.liveScanEnabled) {
+    const liveActive = !state.isFrozen && !state.editMode && !state.calibrating && state.draggingCorner === -1;
+
+    // Continuous ~9Hz auto-adjustment of all 4 corners as the user moves/tilts the phone
+    if (liveActive && state.autoTrackQuad && !state.trackManualOverride && ts - state.lastTrackTime > 110) {
+      state.lastTrackTime = ts;
+      updateLiveAutoTrack();
+    }
+
+    // Coalesce live scans: never queue a new analyze while worker is busy
+    if (liveActive && state.liveScanEnabled && !state.isAnalyzing && state.engineReady) {
       if (ts - state.lastScanTime > 260) {
         state.lastScanTime = ts;
         if (scanActiveMediaFrame(true)) {
-          runWasmAnalysis(false);
+          requestAnalysis(false);
         }
       }
     }
@@ -544,14 +868,36 @@ function renderLoop(ts) {
   ctx.restore();
 
   // Outer AR quad frame + 20x20 grid
+  const isLiveAuto = (
+    state.sourceMode === 'camera' && !state.isFrozen && !state.editMode &&
+    !state.calibrating && state.autoTrackQuad && !state.trackManualOverride
+  );
+  const isAutoLocked = isLiveAuto && (state.trackStatus === 'locked' || state.trackStatus === 'holding');
+
   ctx.save();
-  ctx.strokeStyle = state.editMode ? '#fde047' : 'rgba(255, 255, 255, 0.72)';
-  ctx.lineWidth = state.editMode ? 2.2 : 1.5;
+  if (state.editMode) {
+    ctx.strokeStyle = '#fde047';
+    ctx.lineWidth = 2.2;
+  } else if (state.calibrating) {
+    ctx.strokeStyle = '#60a5fa';
+    ctx.lineWidth = 2.2;
+  } else if (isAutoLocked) {
+    ctx.strokeStyle = 'rgba(74, 222, 128, 0.88)';
+    ctx.lineWidth = 2.2;
+  } else if (isLiveAuto) {
+    ctx.strokeStyle = 'rgba(96, 165, 250, 0.82)';
+    ctx.lineWidth = 1.8;
+    ctx.setLineDash([7, 5]);
+  } else {
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
+    ctx.lineWidth = 1.5;
+  }
   ctx.beginPath();
   ctx.moveTo(state.quad[0].x, state.quad[0].y);
   for (let i = 1; i < 4; i++) ctx.lineTo(state.quad[i].x, state.quad[i].y);
   ctx.closePath();
   ctx.stroke();
+  ctx.setLineDash([]);
 
   for (let i = 1; i < 20; i++) {
     const p = i / 20;
@@ -586,7 +932,7 @@ function renderLoop(ts) {
   }
 
   // Shape anomalies flagged by WASM
-  if (state.analysis && state.analysis.anomalies && state.analysis.anomalies.length > 0) {
+  if (state.analysis && state.analysis.anomalies && state.analysis.anomalies.length > 0 && !state.calibrating) {
     ctx.save();
     ctx.strokeStyle = '#facc15';
     ctx.lineWidth = 2;
@@ -607,7 +953,7 @@ function renderLoop(ts) {
   }
 
   // Projected recommended move
-  if (state.analysis && state.analysis.moves && state.analysis.moves.length > 0) {
+  if (!state.calibrating && state.analysis && state.analysis.moves && state.analysis.moves.length > 0) {
     const mv = state.analysis.moves[Math.min(state.selectedRank, state.analysis.moves.length - 1)];
     const col = COLORS[state.activePlayer];
     const pulse = 0.5 + 0.5 * Math.sin(ts * 0.006);
@@ -658,7 +1004,7 @@ function renderLoop(ts) {
   }
 
   // Draggable Corner Handles
-  if (!state.editMode) {
+  if (!state.editMode && !state.calibrating) {
     const labels = state.lang === 'ja' ? ['左上', '右上', '右下', '左下'] : ['TL', 'TR', 'BR', 'BL'];
     for (let i = 0; i < 4; i++) {
       const pt = state.quad[i];
@@ -687,21 +1033,56 @@ function getPointerPos(e) {
   return { x: e.clientX - rect.left, y: e.clientY - rect.top };
 }
 
+function screenPosToCell(pos) {
+  const H = computeHomography(state.quad);
+  const Hinv = H ? invert3x3(H) : null;
+  if (!Hinv) return null;
+  const uv = projectPoint(Hinv, pos.x, pos.y);
+  const c = Math.floor(uv.x * 20);
+  const r = Math.floor(uv.y * 20);
+  if (r < 0 || r >= 20 || c < 0 || c >= 20) return null;
+  return { r, c, sq: r * 20 + c };
+}
+
+function paintAtPointer(pos) {
+  const cell = screenPosToCell(pos);
+  if (!cell) return;
+  if (state.grid[cell.sq] !== state.brushColor) {
+    state.grid[cell.sq] = state.brushColor;
+    state.paintDirty = true;
+  }
+}
+
 canvas.addEventListener('pointerdown', (e) => {
   const pos = getPointerPos(e);
 
-  if (state.editMode) {
-    const H = computeHomography(state.quad);
-    const Hinv = H ? invert3x3(H) : null;
-    if (!Hinv) return;
-    const uv = projectPoint(Hinv, pos.x, pos.y);
-    const c = Math.floor(uv.x * 20);
-    const r = Math.floor(uv.y * 20);
-    if (r >= 0 && r < 20 && c >= 0 && c < 20) {
-      const sq = r * 20 + c;
-      state.grid[sq] = (state.grid[sq] + 1) % 5;
-      runWasmAnalysis(true);
+  if (state.calibrating) {
+    const cell = screenPosToCell(pos);
+    if (!cell) return;
+    const sampled = drawMediaToSampleCanvas();
+    if (!sampled) return;
+    const imgQuad = state.quad.map((pt) => ({
+      x: ((pt.x - sampled.cover.ox) / sampled.cover.drawW) * sampled.sw,
+      y: ((pt.y - sampled.cover.oy) / sampled.cover.drawH) * sampled.sh,
+    }));
+    const H = computeHomography(imgQuad);
+    if (!H) return;
+    const rgb = sampleCellRgb(sampled.imgData, H, cell.r, cell.c);
+    state.calibDraft[state.calibStep] = rgbToLab(rgb.r, rgb.g, rgb.b);
+    if (state.calibStep < 4) {
+      state.calibStep++;
+      updateCalibBanner();
+    } else {
+      stopCalibration(true);
     }
+    return;
+  }
+
+  if (state.editMode) {
+    state.isPainting = true;
+    state.paintDirty = false;
+    paintAtPointer(pos);
+    canvas.setPointerCapture(e.pointerId);
     return;
   }
 
@@ -718,27 +1099,39 @@ canvas.addEventListener('pointerdown', (e) => {
 });
 
 canvas.addEventListener('pointermove', (e) => {
-  if (state.draggingCorner === -1) return;
   const pos = getPointerPos(e);
-  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (state.isPainting && state.editMode) {
+    paintAtPointer(pos);
+    return;
+  }
+  if (state.draggingCorner === -1) return;
+  const w = state.stageW || canvas.clientWidth;
+  const h = state.stageH || canvas.clientHeight;
   state.quad[state.draggingCorner] = {
     x: Math.max(8, Math.min(w - 8, pos.x)),
     y: Math.max(8, Math.min(h - 8, pos.y)),
   };
 });
 
-function endCornerDrag() {
-  if (state.draggingCorner === -1) return;
-  state.draggingCorner = -1;
-  state.stabilizer.reset();
-  if (state.sourceMode === 'photo' || state.isFrozen) {
-    if (scanActiveMediaFrame(false)) runWasmAnalysis(true);
+function endPointerAction() {
+  if (state.isPainting) {
+    state.isPainting = false;
+    if (state.paintDirty) {
+      state.paintDirty = false;
+      requestAnalysis(true);
+    }
+  }
+  if (state.draggingCorner !== -1) {
+    state.draggingCorner = -1;
+    state.stabilizer.reset();
+    if (state.sourceMode === 'photo' || state.isFrozen) {
+      if (scanActiveMediaFrame(false)) requestAnalysis(true);
+    }
   }
 }
-canvas.addEventListener('pointerup', endCornerDrag);
-canvas.addEventListener('pointercancel', endCornerDrag);
+canvas.addEventListener('pointerup', endPointerAction);
+canvas.addEventListener('pointercancel', endPointerAction);
 
-// Render Pieces Inventory modal grid
 function renderPiecesModal() {
   if (!state.analysis || pieceCatalog.length === 0) return;
   const color = COLORS[state.activePlayer];
@@ -772,23 +1165,47 @@ function renderPiecesModal() {
         ? state.overrideMask[state.activePlayer]
         : state.analysis.remMasks[state.activePlayer];
       state.overrideMask[state.activePlayer] = base ^ (1 << pc.id);
-      runWasmAnalysis(true);
+      requestAnalysis(true);
       renderPiecesModal();
     });
     piecesGridEl.appendChild(btn);
   }
 }
 
-// Language switchers (top bar + Settings modal)
+// Language switchers
 btnLang.addEventListener('click', () => {
   applyLanguage(state.lang === 'en' ? 'ja' : 'en', true);
 });
-
 document.querySelectorAll('.lang-opt').forEach((btn) => {
+  btn.addEventListener('click', () => applyLanguage(btn.dataset.setLang, true));
+});
+
+// 4P / 2P mode switchers
+document.querySelectorAll('.mode-opt').forEach((btn) => {
   btn.addEventListener('click', () => {
-    applyLanguage(btn.dataset.setLang, true);
+    state.twoPlayerMode = (btn.dataset.setMode === '2p');
+    save2P(state.twoPlayerMode);
+    syncDynamicLabels();
+    requestAnalysis(true);
   });
 });
+
+// Brush swatch buttons
+document.querySelectorAll('.brush-btn').forEach((btn) => {
+  btn.addEventListener('click', () => setBrushColor(Number(btn.dataset.brush)));
+});
+document.getElementById('btn-edit-done').addEventListener('click', () => setEditMode(false));
+
+// Calibration banner actions
+document.getElementById('btn-calib-skip').addEventListener('click', () => {
+  if (state.calibStep < 4) {
+    state.calibStep++;
+    updateCalibBanner();
+  } else {
+    stopCalibration(true);
+  }
+});
+document.getElementById('btn-calib-cancel').addEventListener('click', () => stopCalibration(false));
 
 // Color picker
 document.querySelectorAll('.color-chip').forEach((btn) => {
@@ -800,7 +1217,9 @@ document.querySelectorAll('.color-chip').forEach((btn) => {
       b.classList.toggle('is-selected', sel);
       b.setAttribute('aria-checked', sel ? 'true' : 'false');
     });
-    runWasmAnalysis(true);
+    if (state.editMode) setBrushColor(colId + 1);
+    syncDynamicLabels();
+    requestAnalysis(true);
   });
 });
 
@@ -822,23 +1241,13 @@ btnScan.addEventListener('click', () => {
     else freezeCameraFrame();
   } else if (state.sourceMode === 'photo') {
     scanActiveMediaFrame(false);
-    runWasmAnalysis(true);
+    requestAnalysis(true);
   } else {
-    runWasmAnalysis(true);
+    requestAnalysis(true);
   }
 });
 
-btnEdit.addEventListener('click', () => {
-  state.editMode = !state.editMode;
-  btnEdit.classList.toggle('is-active', state.editMode);
-  btnEdit.setAttribute('aria-pressed', state.editMode ? 'true' : 'false');
-  if (state.editMode) {
-    if (state.sourceMode === 'camera' && !state.isFrozen) freezeCameraFrame();
-    showToast(t().toastEditOn, false, 3500);
-  } else {
-    showToast(t().toastEditOff, false, 1800);
-  }
-});
+btnEdit.addEventListener('click', () => setEditMode(!state.editMode));
 
 btnApplyMove.addEventListener('click', () => {
   if (!state.analysis || !state.analysis.moves || state.analysis.moves.length === 0) return;
@@ -850,17 +1259,14 @@ btnApplyMove.addEventListener('click', () => {
   if (state.overrideMask[state.activePlayer] >= 0) {
     state.overrideMask[state.activePlayer] &= ~(1 << mv.pieceId);
   }
-  runWasmAnalysis(true);
+  requestAnalysis(true);
   showToast(t().toastApplied(mv.pieceName, colorName(state.activePlayer)), false, 2200);
 });
 
-document.getElementById('btn-pieces').addEventListener('click', () => {
-  renderPiecesModal();
-});
-
+document.getElementById('btn-pieces').addEventListener('click', () => renderPiecesModal());
 document.getElementById('btn-reset-overrides').addEventListener('click', () => {
   state.overrideMask[state.activePlayer] = -1;
-  runWasmAnalysis(true);
+  requestAnalysis(true);
   renderPiecesModal();
 });
 
@@ -869,12 +1275,10 @@ document.getElementById('src-camera').addEventListener('click', () => {
   settingsDialog.close();
   startCamera();
 });
-
 document.getElementById('src-photo').addEventListener('click', () => {
   settingsDialog.close();
   photoInput.click();
 });
-
 document.getElementById('src-demo').addEventListener('click', () => {
   settingsDialog.close();
   switchToDemoMode();
@@ -893,8 +1297,11 @@ photoInput.addEventListener('change', (e) => {
     state.stabilizer.reset();
     setStatus('statusPhoto', 'is-frozen');
     syncDynamicLabels();
-    if (scanActiveMediaFrame(false)) runWasmAnalysis(true);
-    showToast(t().toastPhotoHint, false, 4000);
+    const snapped = autoSnapBoardQuad(true);
+    if (!snapped) {
+      if (scanActiveMediaFrame(false)) requestAnalysis(true);
+      showToast(t().toastPhotoHint, false, 4000);
+    }
     URL.revokeObjectURL(url);
   };
   img.src = url;
@@ -903,44 +1310,97 @@ photoInput.addEventListener('change', (e) => {
 
 aiModeSelect.addEventListener('change', () => {
   state.mctsSims = Number(aiModeSelect.value);
-  runWasmAnalysis(true);
+  requestAnalysis(true);
 });
 
 satSlider.addEventListener('input', () => {
   state.satThreshold = Number(satSlider.value);
   satValueEl.textContent = state.satThreshold.toFixed(2);
   if (state.sourceMode === 'photo' || state.isFrozen) {
-    if (scanActiveMediaFrame(false)) runWasmAnalysis(true);
+    if (scanActiveMediaFrame(false)) requestAnalysis(true);
   }
 });
 
-chkLiveScan.addEventListener('change', () => {
-  state.liveScanEnabled = chkLiveScan.checked;
+document.getElementById('btn-start-calib').addEventListener('click', () => {
+  settingsDialog.close();
+  startCalibration();
 });
-
-chkShowDots.addEventListener('change', () => {
-  state.showCellDots = chkShowDots.checked;
-});
-
-document.getElementById('btn-reset-quad').addEventListener('click', () => {
-  state.quad = makeDefaultQuad(canvas.clientWidth, canvas.clientHeight);
+document.getElementById('btn-reset-calib').addEventListener('click', () => {
+  state.calibration = null;
+  saveCalibration(null);
+  syncDynamicLabels();
   if (state.sourceMode === 'photo' || state.isFrozen) {
-    if (scanActiveMediaFrame(false)) runWasmAnalysis(true);
+    if (scanActiveMediaFrame(false)) requestAnalysis(true);
+  }
+  showToast(t().toastCalibReset, false, 2600);
+});
+
+trackPill.addEventListener('click', () => {
+  const isManual = !state.autoTrackQuad || state.trackManualOverride;
+  if (isManual) {
+    state.autoTrackQuad = true;
+    state.trackManualOverride = false;
+    chkAutoTrack.checked = true;
+    state.quadTracker.reset();
+    state.trackStatus = 'searching';
+    syncTrackPill();
+    showToast(t().toastTrackAutoOn, false, 2800);
+  } else {
+    state.trackManualOverride = true;
+    state.trackStatus = 'manual';
+    syncTrackPill();
+    showToast(t().toastTrackManual, false, 2800);
+  }
+});
+
+chkAutoTrack.addEventListener('change', () => {
+  state.autoTrackQuad = chkAutoTrack.checked;
+  if (state.autoTrackQuad) {
+    state.trackManualOverride = false;
+    state.quadTracker.reset();
+    state.trackStatus = 'searching';
+  }
+  syncTrackPill();
+});
+chkLiveScan.addEventListener('change', () => { state.liveScanEnabled = chkLiveScan.checked; });
+chkShowDots.addEventListener('change', () => { state.showCellDots = chkShowDots.checked; });
+
+document.getElementById('btn-auto-snap').addEventListener('click', () => {
+  settingsDialog.close();
+  autoSnapBoardQuad(false);
+});
+document.getElementById('btn-reset-quad').addEventListener('click', () => {
+  state.quad = makeDefaultQuad(state.stageW || canvas.clientWidth, state.stageH || canvas.clientHeight);
+  state.quadTracker.reset();
+  state.trackManualOverride = false;
+  state.trackStatus = 'searching';
+  syncTrackPill();
+  if (state.sourceMode === 'photo' || state.isFrozen) {
+    if (scanActiveMediaFrame(false)) requestAnalysis(true);
   }
   settingsDialog.close();
 });
-
 document.getElementById('btn-clear-board').addEventListener('click', () => {
   state.grid.fill(0);
   state.overrideMask = [-1, -1, -1, -1];
-  runWasmAnalysis(true);
+  requestAnalysis(true);
   settingsDialog.close();
   showToast(t().toastCleared, false, 2000);
 });
 
 window.addEventListener('resize', resizeCanvas);
 
-// Bootstrap WebAssembly RL+MCTS engine and start AR renderer
+async function initMainThreadFallback() {
+  mainWasm = await createBlokusCoach();
+  mainWasm._init_engine();
+  mainGridPtr = mainWasm._get_grid_ptr();
+  mainWasm._get_piece_catalog();
+  pieceCatalog = JSON.parse(mainWasm.UTF8ToString(mainWasm._get_result_ptr()));
+  state.engineReady = true;
+  switchToDemoMode();
+  showToast(t().toastInit, false, 4500);
+}
+
 async function init() {
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {});
@@ -950,18 +1410,47 @@ async function init() {
   requestAnimationFrame(renderLoop);
 
   try {
-    wasm = await createBlokusCoach();
-    wasm._init_engine();
-    gridPtr = wasm._get_grid_ptr();
-
-    wasm._get_piece_catalog();
-    pieceCatalog = JSON.parse(wasm.UTF8ToString(wasm._get_result_ptr()));
-
-    switchToDemoMode();
-    showToast(t().toastInit, false, 4500);
-  } catch (err) {
-    setStatus('statusError');
-    showToast(t().toastWasmError(err.message), true, 0);
+    worker = new Worker(new URL('./coach_worker.js', import.meta.url), { type: 'module' });
+    worker.onmessage = (event) => {
+      const msg = event.data;
+      if (msg.type === 'ready') {
+        pieceCatalog = msg.catalog;
+        state.engineReady = true;
+        switchToDemoMode();
+        showToast(t().toastInit, false, 4500);
+      } else if (msg.type === 'demo') {
+        state.grid = new Uint8Array(msg.grid);
+        requestAnalysis(true);
+      } else if (msg.type === 'result') {
+        handleAnalysisResult(msg.requestId, msg.data);
+      } else if (msg.type === 'error') {
+        if (msg.requestId === state.latestRequestId) state.isAnalyzing = false;
+        setStatus('statusError');
+        showToast(t().toastWasmError(msg.message), true, 0);
+      }
+    };
+    worker.onerror = async () => {
+      // Fallback cleanly to main thread if module workers are unsupported
+      worker?.terminate();
+      worker = null;
+      if (!state.engineReady) {
+        try {
+          await initMainThreadFallback();
+        } catch (err) {
+          setStatus('statusError');
+          showToast(t().toastWasmError(err.message), true, 0);
+        }
+      }
+    };
+    worker.postMessage({ type: 'init' });
+  } catch {
+    worker = null;
+    try {
+      await initMainThreadFallback();
+    } catch (err) {
+      setStatus('statusError');
+      showToast(t().toastWasmError(err.message), true, 0);
+    }
   }
 }
 
