@@ -110,11 +110,11 @@ function rgbToHsv(r, g, b) {
 }
 
 const CANONICAL_LAB = [
-  [92, 0, 0],     // 0: Empty white/gray tray
-  [45, 10, -52],  // 1: Blue
-  [80, -4, 72],   // 2: Yellow
-  [48, 62, 34],   // 3: Red
-  [56, -48, 32],  // 4: Green
+  [90, 0, 0],     // 0: Empty white/gray tray
+  [42, 12, -46],  // 1: Blue (cobalt/navy Mattel plastic)
+  [74, -2, 68],   // 2: Yellow
+  [46, 62, 34],   // 3: Red
+  [36, -34, 4],   // 4: Green (emerald/teal Mattel plastic)
 ];
 
 function applyWhiteBalance(r, g, b, bgRgb) {
@@ -159,7 +159,7 @@ function classifyCellProbs(r, g, b, satThreshold, bgRgb, calibration = null) {
   const labChroma = Math.hypot(lab[1], lab[2]);
 
   // Translucent yellow tiles over white grids often read desaturated; give yellow extra margin
-  const isYellowish = (h >= 24 && h < 74 && lab[2] > 14);
+  const isYellowish = (h >= 22 && h < 74 && lab[2] > 14);
   const effSat = isYellowish ? satThreshold * 0.72 : satThreshold;
   const minLabChroma = isYellowish ? (satThreshold * 46) : (satThreshold * 54);
 
@@ -167,10 +167,10 @@ function classifyCellProbs(r, g, b, satThreshold, bgRgb, calibration = null) {
   const isEmptyBySat = (s < effSat && labChroma < minLabChroma) || chroma < effSat * 0.45;
   const isEmptyByVal = v < 0.10 || (v < 0.15 && labChroma < 18);
   if (!isEmptyBySat && !isEmptyByVal) {
-    if (h >= 330 || h < 22) cls = 3;      // Red
-    else if (h >= 22 && h < 74) cls = 2;  // Yellow
-    else if (h >= 74 && h < 174) cls = 4; // Green
-    else if (h >= 174 && h < 288) cls = 1;// Blue
+    if (h >= 332 || h < 20) cls = 3;      // Red
+    else if (h >= 20 && h < 74) cls = 2;  // Yellow
+    else if (h >= 74 && h < 202) cls = 4; // Green (includes Mattel teal/emerald 175°–195°)
+    else if (h >= 202 && h < 292) cls = 1;// Blue (Mattel cobalt/navy ~218°–245°)
     else cls = 3;
   }
 
@@ -523,8 +523,240 @@ export function alignQuadToPrev(quad, prevQuad = null) {
   ];
 }
 
-// Run connected-component + convex-hull quad extraction on a binary mask
-function extractQuadFromMask(mask, gw, gh, stride, width, height) {
+// Fit a robust supporting-tangent line (nx*x + ny*y + d = 0, ||n||=1) to the outermost boundary pixels along side A->B.
+// Pairwise RANSAC is invariant to any initial hull-chord tilt caused by dark corner tiles or hand occlusion.
+function fitOuterSideLine(boundary, pA, pB, cx, cy) {
+  const dx = pB.x - pA.x;
+  const dy = pB.y - pA.y;
+  const L = Math.hypot(dx, dy);
+  if (L < 12) return null;
+
+  const tx = dx / L;
+  const ty = dy / L;
+  // Normal pointing inward toward board centroid
+  let nx = -ty;
+  let ny = tx;
+  if ((cx - pA.x) * nx + (cy - pA.y) * ny < 0) {
+    nx = -nx;
+    ny = -ny;
+  }
+
+  const fallback = { nx, ny, d: -(nx * pA.x + ny * pA.y) };
+
+  const numBins = 32;
+  const binBest = new Array(numBins).fill(null);
+  const maxBand = Math.max(16, L * 0.14);
+
+  for (let i = 0; i < boundary.length; i++) {
+    const pt = boundary[i];
+    const rx = pt.x - pA.x;
+    const ry = pt.y - pA.y;
+    const along = rx * tx + ry * ty;
+    const frac = along / L;
+    if (frac < 0.03 || frac > 0.97) continue;
+    const inward = rx * nx + ry * ny;
+    if (inward < -maxBand || inward > maxBand) continue;
+    const bi = Math.min(numBins - 1, Math.floor(((frac - 0.03) / 0.94) * numBins));
+    if (!binBest[bi] || inward < binBest[bi].inward) {
+      binBest[bi] = { x: pt.x, y: pt.y, inward, bi };
+    }
+  }
+
+  const valid = binBest.filter(Boolean);
+  if (valid.length < 5) return fallback;
+
+  // Pairwise supporting-tangent RANSAC over outer-bin points (<= 32 points => < 0.05 ms)
+  const inlierTol = Math.max(2.6, L * 0.011);
+  const outTol = Math.max(3.0, L * 0.013);
+  let bestScore = -1e9;
+  let bestLine = fallback;
+
+  for (let i = 0; i < valid.length; i++) {
+    for (let j = i + 1; j < valid.length; j++) {
+      if (valid[j].bi - valid[i].bi < 5) continue;
+      const ex = valid[j].x - valid[i].x;
+      const ey = valid[j].y - valid[i].y;
+      const el = Math.hypot(ex, ey);
+      if (el < L * 0.16) continue;
+      let lnx = -ey / el;
+      let lny = ex / el;
+      if ((cx - valid[i].x) * lnx + (cy - valid[i].y) * lny < 0) {
+        lnx = -lnx;
+        lny = -lny;
+      }
+      // Reject lines tilted > 18° away from expected side orientation
+      if (lnx * nx + lny * ny < 0.95) continue;
+      const ld = -(lnx * valid[i].x + lny * valid[i].y);
+
+      let inliers = 0;
+      let outsideViolations = 0;
+      let spanMin = 999, spanMax = -1;
+      for (let k = 0; k < valid.length; k++) {
+        const sDist = lnx * valid[k].x + lny * valid[k].y + ld; // >0 inside board, <0 outside
+        if (Math.abs(sDist) <= inlierTol) {
+          inliers++;
+          if (valid[k].bi < spanMin) spanMin = valid[k].bi;
+          if (valid[k].bi > spanMax) spanMax = valid[k].bi;
+        } else if (sDist < -outTol) {
+          outsideViolations++;
+        }
+      }
+
+      // Strongly reward true outer supporting walls (many collinear bins, wide span, zero points sticking outside)
+      const spanBonus = inliers >= 2 ? (spanMax - spanMin) * 0.18 : 0;
+      const score = inliers + spanBonus - outsideViolations * 3.5;
+      if (score > bestScore) {
+        bestScore = score;
+        bestLine = { nx: lnx, ny: lny, d: ld };
+      }
+    }
+  }
+
+  // Final least-squares PCA polish on the winning RANSAC inliers
+  const inlierPts = valid.filter((p) => Math.abs(bestLine.nx * p.x + bestLine.ny * p.y + bestLine.d) <= inlierTol);
+  if (inlierPts.length < 4) return bestLine;
+
+  let mx = 0, my = 0;
+  for (const p of inlierPts) { mx += p.x; my += p.y; }
+  mx /= inlierPts.length;
+  my /= inlierPts.length;
+
+  let sxx = 0, sxy = 0, syy = 0;
+  for (const p of inlierPts) {
+    const ux = p.x - mx, uy = p.y - my;
+    sxx += ux * ux; sxy += ux * uy; syy += uy * uy;
+  }
+  const theta = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+  let lnx = -Math.sin(theta);
+  let lny = Math.cos(theta);
+  if (lnx * nx + lny * ny < 0) { lnx = -lnx; lny = -lny; }
+  return { nx: lnx, ny: lny, d: -(lnx * mx + lny * my) };
+}
+
+function intersectLines(L1, L2) {
+  const det = L1.nx * L2.ny - L1.ny * L2.nx;
+  if (Math.abs(det) < 1e-5) return null;
+  return {
+    x: (L1.ny * L2.d - L2.ny * L1.d) / det,
+    y: (L2.nx * L1.d - L1.nx * L2.d) / det,
+  };
+}
+
+// Per-side 20x20 grid-groove rim-inset refinement:
+// Finds individual (insetLeft, insetRight, insetTop, insetBottom) so grid lines snap onto physical molded ridges
+function refineGridInsets(imageData, outerQuad) {
+  const H = computeHomography(outerQuad);
+  if (!H) return null;
+  const { data, width, height } = imageData;
+
+  const NB = 240;
+  const profU = new Float32Array(NB);
+  const profV = new Float32Array(NB);
+  const rowR = new Float32Array(NB);
+  const rowG = new Float32Array(NB);
+  const rowB = new Float32Array(NB);
+  const rowL = new Float32Array(NB);
+
+  const sampleProfile = (isHorizontal, outProf) => {
+    const scanCount = 20;
+    for (let s = 0; s < scanCount; s++) {
+      const orth = 0.04 + ((s + 0.5) / scanCount) * 0.92;
+      for (let i = 0; i < NB; i++) {
+        const t = i / (NB - 1);
+        const pt = isHorizontal ? projectPoint(H, t, orth) : projectPoint(H, orth, t);
+        const px = Math.round(pt.x);
+        const py = Math.round(pt.y);
+        if (px >= 0 && px < width && py >= 0 && py < height) {
+          const idx = (py * width + px) * 4;
+          const r = data[idx], g = data[idx + 1], b = data[idx + 2];
+          rowR[i] = r; rowG[i] = g; rowB[i] = b;
+          rowL[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+        } else {
+          rowR[i] = rowG[i] = rowB[i] = rowL[i] = 0;
+        }
+      }
+      for (let i = 1; i < NB - 1; i++) {
+        // Color/luma step (tile edges + outer rim edge) + dark groove valley between white squares
+        const grad = (
+          Math.abs(rowR[i + 1] - rowR[i - 1]) +
+          Math.abs(rowG[i + 1] - rowG[i - 1]) +
+          Math.abs(rowB[i + 1] - rowB[i - 1])
+        ) * 0.33;
+        const groove = Math.max(0, 0.5 * (rowL[i - 1] + rowL[i + 1]) - rowL[i]) * 3.2;
+        outProf[i] += grad + groove;
+      }
+    }
+    let mean = 0;
+    for (let i = 1; i < NB - 1; i++) {
+      outProf[i] /= scanCount;
+      mean += outProf[i];
+    }
+    mean /= (NB - 2);
+    return mean;
+  };
+
+  const meanU = sampleProfile(true, profU);
+  const meanV = sampleProfile(false, profV);
+
+  const solveAxis = (prof, meanVal, minA, maxA, minB, maxB, priorA, priorB) => {
+    // On flat synthetic images with no internal grid texture, use the clean default rim inset
+    if (meanVal < 3.5) return [priorA, priorB];
+    const invMean = 1.0 / meanVal;
+
+    const sampleAt = (coord) => {
+      const f = coord * (NB - 1);
+      const i0 = Math.max(1, Math.min(NB - 2, Math.floor(f)));
+      const i1 = Math.min(NB - 2, i0 + 1);
+      const frac = f - i0;
+      return (prof[i0] * (1 - frac) + prof[i1] * frac) * invMean;
+    };
+
+    let bestScore = -1e9;
+    let bestA = priorA;
+    let bestB = priorB;
+    const step = 0.0025;
+
+    for (let a = minA; a <= maxA + 1e-6; a += step) {
+      for (let b = minB; b <= maxB + 1e-6; b += step) {
+        const span = 1.0 - a - b;
+        if (span < 0.86) continue;
+        let lineSum = 0;
+        let centerSum = 0;
+        for (let k = 0; k <= 20; k++) {
+          const uLine = a + (k / 20) * span;
+          lineSum += sampleAt(uLine);
+          if (k < 20) {
+            const uMid = a + ((k + 0.5) / 20) * span;
+            centerSum += sampleAt(uMid);
+          }
+        }
+        const contrast = (lineSum / 21) - (centerSum / 20);
+        const priorPen = 260 * ((a - priorA) * (a - priorA) + (b - priorB) * (b - priorB));
+        const score = contrast - priorPen;
+        if (score > bestScore) {
+          bestScore = score;
+          bestA = a;
+          bestB = b;
+        }
+      }
+    }
+    return [bestA, bestB];
+  };
+
+  // Standard Mattel tray: ~2.2-2.6% left/right/top rim; slightly deeper bottom wall under tilt
+  const [inL, inR] = solveAxis(profU, meanU, 0.012, 0.044, 0.012, 0.044, 0.024, 0.024);
+  const [inT, inB] = solveAxis(profV, meanV, 0.012, 0.044, 0.014, 0.056, 0.024, 0.030);
+
+  return [
+    projectPoint(H, inL, inT),
+    projectPoint(H, 1 - inR, inT),
+    projectPoint(H, 1 - inR, 1 - inB),
+    projectPoint(H, inL, 1 - inB),
+  ];
+}
+
+// Run connected-component + convex-hull + robust 4-edge line intersection + 20x20 grid-line inset refinement
+function extractQuadFromMask(mask, gw, gh, stride, width, height, imageData) {
   const total = gw * gh;
   // 1-pass 3x3 dilation to bridge thin shadows and plastic grid grooves across the board rim
   const dilated = new Uint8Array(total);
@@ -573,7 +805,7 @@ function extractQuadFromMask(mask, gw, gh, stride, width, height) {
   const areaFrac = bestCount / total;
   if (!bestPixels || areaFrac < 0.05 || areaFrac > 0.94) return null;
 
-  // Collect only outer boundary pixels of the winning component for fast convex hull
+  // Collect outer boundary pixels of the winning component
   const boundary = [];
   for (let k = 0; k < bestPixels.length; k++) {
     const cur = bestPixels[k];
@@ -589,18 +821,54 @@ function extractQuadFromMask(mask, gw, gh, stride, width, height) {
 
   if (boundary.length < 8) return null;
   const hull = convexHull(boundary);
-  const quad = simplifyHullToQuad(hull);
-  if (!quad) return null;
+  const roughQuad = simplifyHullToQuad(hull);
+  if (!roughQuad) return null;
 
-  const ordered = alignQuadToPrev(quad, null);
+  const hullOrdered = alignQuadToPrev(roughQuad, null);
+  const hcx = (hullOrdered[0].x + hullOrdered[1].x + hullOrdered[2].x + hullOrdered[3].x) * 0.25;
+  const hcy = (hullOrdered[0].y + hullOrdered[1].y + hullOrdered[2].y + hullOrdered[3].y) * 0.25;
+
+  // Fit 4 robust edge lines along the straight tray walls and intersect them for sharp un-notched corners
+  const lines = [0, 1, 2, 3].map((s) =>
+    fitOuterSideLine(boundary, hullOrdered[s], hullOrdered[(s + 1) % 4], hcx, hcy),
+  );
+  let outerQuad = hullOrdered;
+  if (lines.every(Boolean)) {
+    const fitted = [
+      intersectLines(lines[3], lines[0]),
+      intersectLines(lines[0], lines[1]),
+      intersectLines(lines[1], lines[2]),
+      intersectLines(lines[2], lines[3]),
+    ];
+    const avgSide = (
+      Math.hypot(hullOrdered[1].x - hullOrdered[0].x, hullOrdered[1].y - hullOrdered[0].y) +
+      Math.hypot(hullOrdered[2].x - hullOrdered[1].x, hullOrdered[2].y - hullOrdered[1].y)
+    ) * 0.5;
+    const maxShift = Math.max(24, avgSide * 0.18);
+    if (fitted.every((pt, i) => pt && Math.hypot(pt.x - hullOrdered[i].x, pt.y - hullOrdered[i].y) <= maxShift)) {
+      outerQuad = alignQuadToPrev(fitted, hullOrdered);
+    }
+  }
+
+  // Compensate ~0.75 * stride outward expansion caused by the 1-pass 3x3 mask dilation
+  const ocx = (outerQuad[0].x + outerQuad[1].x + outerQuad[2].x + outerQuad[3].x) * 0.25;
+  const ocy = (outerQuad[0].y + outerQuad[1].y + outerQuad[2].y + outerQuad[3].y) * 0.25;
+  const shrinkPx = stride * 0.75;
+  outerQuad = outerQuad.map((pt) => {
+    const vx = pt.x - ocx;
+    const vy = pt.y - ocy;
+    const d = Math.hypot(vx, vy);
+    const scale = d > shrinkPx ? (d - shrinkPx) / d : 1;
+    return { x: ocx + vx * scale, y: ocy + vy * scale };
+  });
 
   // Geometric validity: side lengths, perspective taper ratio, interior angles, and solidity
   const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
   const sides = [
-    dist(ordered[0], ordered[1]),
-    dist(ordered[1], ordered[2]),
-    dist(ordered[2], ordered[3]),
-    dist(ordered[3], ordered[0]),
+    dist(outerQuad[0], outerQuad[1]),
+    dist(outerQuad[1], outerQuad[2]),
+    dist(outerQuad[2], outerQuad[3]),
+    dist(outerQuad[3], outerQuad[0]),
   ];
   const minSide = Math.min(...sides);
   if (minSide < Math.min(width, height) * 0.14) return null;
@@ -610,16 +878,14 @@ function extractQuadFromMask(mask, gw, gh, stride, width, height) {
   const aspect = avgW / Math.max(1, avgH);
   if (aspect < 0.38 || aspect > 2.65) return null;
 
-  // Opposite-edge taper check (allows steep handheld perspective while rejecting triangles)
   const wTaper = Math.max(sides[0], sides[2]) / Math.max(1, Math.min(sides[0], sides[2]));
   const hTaper = Math.max(sides[1], sides[3]) / Math.max(1, Math.min(sides[1], sides[3]));
   if (wTaper > 2.4 || hTaper > 2.4) return null;
 
-  // Interior corner angle check (must be roughly 40°..145°)
   for (let i = 0; i < 4; i++) {
-    const pPrev = ordered[(i + 3) % 4];
-    const pCur = ordered[i];
-    const pNext = ordered[(i + 1) % 4];
+    const pPrev = outerQuad[(i + 3) % 4];
+    const pCur = outerQuad[i];
+    const pNext = outerQuad[(i + 1) % 4];
     const v1x = pPrev.x - pCur.x, v1y = pPrev.y - pCur.y;
     const v2x = pNext.x - pCur.x, v2y = pNext.y - pCur.y;
     const d1 = Math.hypot(v1x, v1y), d2 = Math.hypot(v2x, v2y);
@@ -630,40 +896,42 @@ function extractQuadFromMask(mask, gw, gh, stride, width, height) {
 
   let polyArea = 0;
   for (let i = 0; i < 4; i++) {
-    const a = ordered[i], b = ordered[(i + 1) % 4];
+    const a = outerQuad[i], b = outerQuad[(i + 1) % 4];
     polyArea += (a.x * b.y - b.x * a.y);
   }
   polyArea = Math.abs(polyArea) * 0.5;
   const quadFrac = polyArea / (width * height);
   if (quadFrac < 0.06 || quadFrac > 0.94) return null;
 
-  // Solidity check: component must meaningfully fill the candidate quad (rejects sparse clutter)
   const compAreaPx = bestCount * stride * stride;
   const solidity = compAreaPx / Math.max(1, polyArea);
-  if (solidity < 0.36) return null;
+  if (solidity < 0.34) return null;
 
-  // Inset 3.4% toward centroid to align with inner 20x20 playing grid instead of outer white rim
-  const cx = (ordered[0].x + ordered[1].x + ordered[2].x + ordered[3].x) * 0.25;
-  const cy = (ordered[0].y + ordered[1].y + ordered[2].y + ordered[3].y) * 0.25;
-  const inset = 0.034;
-  return ordered.map((pt) => ({
-    x: pt.x + (cx - pt.x) * inset,
-    y: pt.y + (cy - pt.y) * inset,
+  // Snap inner playing grid to the 20x20 molded plastic grooves via per-side inset optimization
+  const refined = refineGridInsets(imageData, outerQuad);
+  if (refined) return refined;
+
+  const inset = 0.028;
+  return outerQuad.map((pt) => ({
+    x: pt.x + (ocx - pt.x) * inset,
+    y: pt.y + (ocy - pt.y) * inset,
   }));
 }
 
 // Auto-detect Blokus board quad at arbitrary rotation and perspective angle
 export function detectBoardQuad(imageData) {
   const { data, width, height } = imageData;
-  const stride = Math.max(2, Math.round(Math.max(width, height) / 140));
+  const stride = Math.max(2, Math.round(Math.max(width, height) / 160));
   const gw = Math.floor(width / stride);
   const gh = Math.floor(height / stride);
   const total = gw * gh;
   if (total < 120) return null;
 
+  const whiteness = new Float32Array(total);
   const lum = new Float32Array(total);
   const satArr = new Float32Array(total);
-  let sum = 0, sumSq = 0;
+  let wSum = 0, wSumSq = 0;
+  let lSum = 0, lSumSq = 0;
 
   for (let y = 0; y < gh; y++) {
     const py = y * stride;
@@ -675,41 +943,58 @@ export function detectBoardQuad(imageData) {
       const minC = Math.min(r, g, b);
       const sat = maxC > 0 ? (maxC - minC) / maxC : 0;
       const l = 0.299 * r + 0.587 * g + 0.114 * b;
-      // Slightly attenuate saturated background objects while preserving white tray + bright yellow
-      const score = sat > 0.40 ? l * 0.88 : l;
+      // Whiteness strongly separates cool white plastic from warm oak wood tables & human skin
+      const wScore = l * Math.max(0, 1 - 1.35 * sat);
       const gi = y * gw + x;
-      lum[gi] = score;
+      whiteness[gi] = wScore;
+      lum[gi] = l;
       satArr[gi] = sat;
-      sum += score;
-      sumSq += score * score;
+      wSum += wScore;
+      wSumSq += wScore * wScore;
+      lSum += l;
+      lSumSq += l * l;
     }
   }
 
-  const mean = sum / total;
-  const std = Math.sqrt(Math.max(0, sumSq / total - mean * mean));
-  if (std < 12) return null; // Flat/blank frame with no contrast
-
-  const otsuT = computeOtsuThreshold(lum);
-  const primaryT = Math.max(85, Math.min(215, otsuT));
+  const wMean = wSum / total;
+  const wStd = Math.sqrt(Math.max(0, wSumSq / total - wMean * wMean));
+  const lMean = lSum / total;
+  const lStd = Math.sqrt(Math.max(0, lSumSq / total - lMean * lMean));
+  if (wStd < 10 && lStd < 12) return null;
 
   const mask = new Uint8Array(total);
-  for (let i = 0; i < total; i++) {
-    if (lum[i] >= primaryT) mask[i] = 1;
+
+  // Pass 1 (Primary): Whiteness Otsu — cleanly isolates white Blokus tray from wood, hands, & spare tiles
+  if (wStd >= 10) {
+    const otsuW = computeOtsuThreshold(whiteness);
+    const whiteT = Math.max(82, Math.min(200, Math.max(otsuW, wMean + 0.22 * wStd)));
+    for (let i = 0; i < total; i++) {
+      if (whiteness[i] >= whiteT && satArr[i] < 0.28) mask[i] = 1;
+    }
+    const q1 = extractQuadFromMask(mask, gw, gh, stride, width, height, imageData);
+    if (q1) return q1;
   }
 
-  let quad = extractQuadFromMask(mask, gw, gh, stride, width, height);
-  if (quad) return quad;
-
-  // Fallback pass for lighter tables: tighten threshold + prefer neutral white plastic rim
-  const strictT = Math.max(primaryT + 14, Math.min(225, mean + 0.55 * std));
+  // Pass 2 (Fallback for dim lighting / cool-tinted tables): luminance Otsu with low-saturation guard
+  const otsuL = computeOtsuThreshold(lum);
+  const lumT = Math.max(85, Math.min(215, otsuL));
   mask.fill(0);
   for (let i = 0; i < total; i++) {
-    if (lum[i] >= strictT && satArr[i] < 0.38) mask[i] = 1;
+    if (lum[i] >= lumT && satArr[i] < 0.36) mask[i] = 1;
   }
-  return extractQuadFromMask(mask, gw, gh, stride, width, height);
+  const q2 = extractQuadFromMask(mask, gw, gh, stride, width, height, imageData);
+  if (q2) return q2;
+
+  // Pass 3 (Light table fallback): strict top neutral highlights
+  const strictT = Math.max(lumT + 14, Math.min(225, lMean + 0.55 * lStd));
+  mask.fill(0);
+  for (let i = 0; i < total; i++) {
+    if (lum[i] >= strictT && satArr[i] < 0.26) mask[i] = 1;
+  }
+  return extractQuadFromMask(mask, gw, gh, stride, width, height, imageData);
 }
 
-// Smooth, flicker-resistant continuous 4-corner tracker for handheld live camera AR
+// Smooth, jitter-free, occlusion-resistant continuous 4-corner tracker for handheld live camera AR
 export class QuadTracker {
   constructor() {
     this.reset();
@@ -728,7 +1013,8 @@ export class QuadTracker {
       this.missedFrames++;
       this.pendingJumpQuad = null;
       this.pendingJumpCount = 0;
-      if (this.missedFrames >= 12) {
+      // Hold the locked AR frame for ~1.8s so passing hands never break the overlay lock
+      if (this.missedFrames >= 18) {
         this.locked = false;
         this.consecutiveLocks = 0;
       }
@@ -751,20 +1037,34 @@ export class QuadTracker {
     }
 
     let totalDisp = 0;
+    let maxSideDelta = 0;
     for (let i = 0; i < 4; i++) {
       totalDisp += Math.hypot(aligned[i].x - currentQuad[i].x, aligned[i].y - currentQuad[i].y);
+      const sOld = Math.hypot(
+        currentQuad[(i + 1) % 4].x - currentQuad[i].x,
+        currentQuad[(i + 1) % 4].y - currentQuad[i].y,
+      );
+      const sNew = Math.hypot(
+        aligned[(i + 1) % 4].x - aligned[i].x,
+        aligned[(i + 1) % 4].y - aligned[i].y,
+      );
+      if (sOld > 10) {
+        const rel = Math.abs(sNew - sOld) / sOld;
+        if (rel > maxSideDelta) maxSideDelta = rel;
+      }
     }
     const avgDisp = totalDisp * 0.25;
 
-    // Reject single-frame sudden jumps (e.g., hand crossing in front of the lens)
-    const jumpLimit = Math.max(90, stageW * 0.30);
-    if (this.consecutiveLocks >= 4 && avgDisp > jumpLimit) {
+    // Reject sudden jumps OR sudden single-edge deformations (e.g., hand blocking one border)
+    const jumpLimit = Math.max(75, stageW * 0.24);
+    const isSuddenAnomaly = this.consecutiveLocks >= 3 && (avgDisp > jumpLimit || maxSideDelta > 0.16);
+    if (isSuddenAnomaly) {
       if (this.pendingJumpQuad) {
         let pDisp = 0;
         for (let i = 0; i < 4; i++) {
           pDisp += Math.hypot(aligned[i].x - this.pendingJumpQuad[i].x, aligned[i].y - this.pendingJumpQuad[i].y);
         }
-        if (pDisp * 0.25 < 45) {
+        if (pDisp * 0.25 < 38) {
           this.pendingJumpCount++;
         } else {
           this.pendingJumpQuad = aligned;
@@ -775,7 +1075,7 @@ export class QuadTracker {
         this.pendingJumpCount = 1;
       }
 
-      if (this.pendingJumpCount < 2) {
+      if (this.pendingJumpCount < 3) {
         return { quad: currentQuad, movedPx: 0, status: 'holding' };
       }
       this.pendingJumpQuad = null;
@@ -787,11 +1087,16 @@ export class QuadTracker {
 
     this.consecutiveLocks++;
 
-    // Adaptive EMA: strong damping on micro-jitter, fast response when camera moves
-    let alpha = 0.30;
-    if (avgDisp < 2.2) alpha = 0.12;
-    else if (avgDisp < 10) alpha = 0.26;
-    else if (avgDisp < 36) alpha = 0.48;
+    // Sub-pixel jitter deadzone: rock-solid locked overlay when phone is held steady
+    if (this.consecutiveLocks >= 3 && avgDisp < 1.8) {
+      return { quad: currentQuad, movedPx: 0, status: 'locked' };
+    }
+
+    // Adaptive EMA: strong damping on small tremors, fast follow when panning/tilting
+    let alpha = 0.28;
+    if (avgDisp < 4.0) alpha = 0.16;
+    else if (avgDisp < 12) alpha = 0.30;
+    else if (avgDisp < 36) alpha = 0.50;
     else alpha = 0.72;
 
     const smoothed = currentQuad.map((prev, i) => ({
