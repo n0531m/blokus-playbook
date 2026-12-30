@@ -8,10 +8,10 @@
 
 namespace blokus {
 
-constexpr int ACTION_FEAT_DIM = 38;
+constexpr int ACTION_FEAT_DIM = 42;
 constexpr int POLICY_HIDDEN = 48;
 
-constexpr int STATE_FEAT_DIM = 24;
+constexpr int STATE_FEAT_DIM = 28;
 constexpr int VALUE_HIDDEN = 48;
 
 struct TurnContext {
@@ -25,6 +25,10 @@ struct TurnContext {
     int active_opps = 0;
 };
 
+inline bool is_teammate(const GameState& st, int p, int o) {
+    return st.two_player_mode && (o == (p ^ 2));
+}
+
 inline TurnContext build_turn_context(const GameState& st, int p) {
     TurnContext ctx;
     ctx.opp_union_corners = Bitboard{};
@@ -32,27 +36,91 @@ inline TurnContext build_turn_context(const GameState& st, int p) {
     ctx.opp_best_rem_sq = 1000;
     double rem_sum = 0.0;
     double corn_sum = 0.0;
+    int opp_total = 0;
     ctx.active_opps = 0;
 
     for (int k = 0; k < 4; ++k) {
         ctx.corners[k] = st.open_corners(k);
         ctx.corner_cnt[k] = ctx.corners[k].popcount();
-        if (k != p) {
-            rem_sum += st.remaining_squares[k];
-            if (st.remaining_squares[k] < ctx.opp_best_rem_sq) {
-                ctx.opp_best_rem_sq = st.remaining_squares[k];
-                ctx.leader_idx = k;
-            }
-            if (!st.passed[k]) {
-                ctx.opp_union_corners |= ctx.corners[k];
-                corn_sum += ctx.corner_cnt[k];
-                ctx.active_opps++;
-            }
+        if (k == p || is_teammate(st, p, k)) continue;
+        opp_total++;
+        rem_sum += st.remaining_squares[k];
+        if (st.remaining_squares[k] < ctx.opp_best_rem_sq) {
+            ctx.opp_best_rem_sq = st.remaining_squares[k];
+            ctx.leader_idx = k;
+        }
+        if (!st.passed[k]) {
+            ctx.opp_union_corners |= ctx.corners[k];
+            corn_sum += ctx.corner_cnt[k];
+            ctx.active_opps++;
         }
     }
-    ctx.opp_avg_rem_sq = rem_sum / 3.0;
-    ctx.opp_avg_corners = ctx.active_opps ? (corn_sum / ctx.active_opps) : 0.0;
+    ctx.opp_avg_rem_sq = opp_total ? (rem_sum / (double)opp_total) : 89.0;
+    ctx.opp_avg_corners = ctx.active_opps ? (corn_sum / (double)ctx.active_opps) : 0.0;
     return ctx;
+}
+
+// Fast 3-layer multi-source Blokus-legal Voronoi BFS using bitboard dilation
+inline std::pair<double, double> compute_voronoi_stats(
+    const GameState& st, int p,
+    const Bitboard& occ, const Bitboard& ortho_p, const Bitboard& corners_p,
+    const Bitboard all_corners[4], int active_opps,
+    const Bitboard* removed_cells = nullptr) {
+
+    Bitboard front[4];
+    Bitboard claimed[4];
+    Bitboard ortho_mask[4];
+    bool active[4] = {false, false, false, false};
+
+    for (int k = 0; k < 4; ++k) {
+        if (k == p) {
+            front[k] = corners_p;
+            claimed[k] = corners_p;
+            ortho_mask[k] = ortho_p;
+            active[k] = corners_p.any();
+        } else if (!st.passed[k] && !is_teammate(st, p, k)) {
+            Bitboard c = removed_cells ? all_corners[k].and_not(*removed_cells) : all_corners[k];
+            front[k] = c;
+            claimed[k] = c;
+            ortho_mask[k] = st.own_ortho[k];
+            active[k] = c.any();
+        }
+    }
+
+    Bitboard visited = occ | front[0] | front[1] | front[2] | front[3];
+
+    for (int step = 0; step < 3; ++step) {
+        Bitboard nf[4];
+        for (int k = 0; k < 4; ++k) {
+            if (!active[k]) continue;
+            nf[k] = ENGINE.dilate_ortho(front[k]).and_not(visited).and_not(ortho_mask[k]);
+        }
+        Bitboard step_union = nf[0] | nf[1] | nf[2] | nf[3];
+        if (!step_union.any()) break;
+
+        for (int k = 0; k < 4; ++k) {
+            if (!active[k]) continue;
+            Bitboard others;
+            for (int j = 0; j < 4; ++j) {
+                if (j != k) others |= nf[j];
+            }
+            claimed[k] |= nf[k].and_not(others);
+            front[k] = nf[k];
+        }
+        visited |= step_union;
+    }
+
+    int own_vor = claimed[p].popcount();
+    int opp_vor_sum = 0;
+    for (int k = 0; k < 4; ++k) {
+        if (k == p || is_teammate(st, p, k)) continue;
+        opp_vor_sum += claimed[k].popcount();
+    }
+    int total_vor = own_vor + opp_vor_sum;
+    double ratio = (total_vor > 0) ? ((double)own_vor / (double)total_vor) : 0.25;
+    double opp_avg = active_opps > 0 ? ((double)opp_vor_sum / (double)active_opps) : 0.0;
+    double margin = ((double)own_vor - opp_avg) / 40.0;
+    return {ratio, margin};
 }
 
 inline void extract_action_features(const GameState& st, int p, int pl_id,
@@ -68,10 +136,10 @@ inline void extract_action_features(const GameState& st, int p, int pl_id,
     out[2] = (double)pieces_left / 21.0;
     out[3] = (double)new_rem_sq / 89.0;
 
-    // Move / piece characteristics
+    // Move / piece characteristics (using inferred physical start corner!)
     out[4] = (double)pl.size / 5.0;
     out[5] = pl.center_score / 13.5;
-    out[6] = pl.reach_from_corner[p] / 38.0;
+    out[6] = pl.reach_from_corner[st.start_corner_idx[p]] / 38.0;
     out[7] = (double)pl.edge_cells / 5.0;
     out[8] = (pl.piece_id == PC_I1) ? 1.0 : 0.0;
     out[9] = (pl.piece_id == PC_O4) ? 1.0 : 0.0;
@@ -131,10 +199,10 @@ inline void extract_action_features(const GameState& st, int p, int pl_id,
     out[27] = (double)(new_c - contested) / 15.0;
     out[28] = (double)contested / 10.0;
 
-    // Opponent interaction & blocking
+    // Opponent interaction & blocking (excludes teammate in 2P mode)
     int dk = 0, ch = 0, ldk = 0, lch = 0;
     for (int o = 0; o < 4; ++o) {
-        if (o == p || st.passed[o]) continue;
+        if (o == p || is_teammate(st, p, o) || st.passed[o]) continue;
         int d = pl.cells.intersect_count(ctx.corners[o]);
         int h = pl.ortho.intersect_count(ctx.corners[o]);
         dk += d;
@@ -155,6 +223,15 @@ inline void extract_action_features(const GameState& st, int p, int pl_id,
     out[35] = (double)(ctx.opp_best_rem_sq - new_rem_sq) / 40.0;
     out[36] = (ctx.opp_avg_rem_sq - (double)new_rem_sq) / 40.0;
     out[37] = (pieces_left == 0) ? ((pl.piece_id == PC_I1) ? 1.0 : 0.75) : 0.0;
+
+    // V2 spatial features: pocket survival + 3-step Blokus-legal Voronoi territory
+    Bitboard legal_empty = ENGINE.board_mask.and_not(new_forb);
+    out[38] = ENGINE.has_2x2_pocket(legal_empty, new_corners) ? 1.0 : 0.0;
+    out[39] = ENGINE.has_1x4_lane(legal_empty, new_corners) ? 1.0 : 0.0;
+    auto [vor_ratio, vor_margin] = compute_voronoi_stats(
+        st, p, new_occ, new_ortho, new_corners, ctx.corners, ctx.active_opps, &pl.cells);
+    out[40] = vor_ratio;
+    out[41] = vor_margin;
 }
 
 inline void extract_state_features(const GameState& st, int p,
@@ -168,10 +245,12 @@ inline void extract_state_features(const GameState& st, int p,
     int best_opp_rem = 1000;
     double opp_rem_sum = 0.0;
     double opp_corn_sum = 0.0;
+    int opp_total = 0;
     int active_opps = 0;
 
     for (int o = 0; o < 4; ++o) {
-        if (o == p) continue;
+        if (o == p || is_teammate(st, p, o)) continue;
+        opp_total++;
         opp_rem_sum += st.remaining_squares[o];
         if (st.remaining_squares[o] < best_opp_rem) best_opp_rem = st.remaining_squares[o];
         if (!st.passed[o]) {
@@ -180,8 +259,8 @@ inline void extract_state_features(const GameState& st, int p,
             active_opps++;
         }
     }
-    double avg_opp_rem = opp_rem_sum / 3.0;
-    double avg_opp_corn = active_opps ? (opp_corn_sum / active_opps) : 0.0;
+    double avg_opp_rem = opp_total ? (opp_rem_sum / (double)opp_total) : 89.0;
+    double avg_opp_corn = active_opps ? (opp_corn_sum / (double)active_opps) : 0.0;
 
     int own_c = 0, ge2 = 0, ge3 = 0, eq0 = 0;
     int min_r = 20, max_r = -1, min_c = 20, max_c = -1;
@@ -232,6 +311,16 @@ inline void extract_state_features(const GameState& st, int p,
     out[21] = (avg_opp_rem - (double)st.remaining_squares[p]) / 40.0;
     out[22] = ((double)own_c - avg_opp_corn) / 15.0;
     out[23] = (double)active_opps / 3.0;
+
+    // V2 spatial features
+    Bitboard legal_empty = ENGINE.board_mask.and_not(forb);
+    Bitboard own_c_bb = st.passed[p] ? Bitboard{} : all_corners[p];
+    out[24] = (!st.passed[p] && ENGINE.has_2x2_pocket(legal_empty, own_c_bb)) ? 1.0 : 0.0;
+    out[25] = (!st.passed[p] && ENGINE.has_1x4_lane(legal_empty, own_c_bb)) ? 1.0 : 0.0;
+    auto [vor_ratio, vor_margin] = compute_voronoi_stats(
+        st, p, st.occupied, st.own_ortho[p], own_c_bb, all_corners, active_opps, nullptr);
+    out[26] = vor_ratio;
+    out[27] = vor_margin;
 }
 
 // Residual MLP for Action Policy: z = w_lin^T x + w2^T tanh(W1 x + b1)
@@ -386,6 +475,12 @@ struct ValueNet {
             extract_state_features(st, k, all_c, all_cnt, feat);
             vals[k] = forward_fast(feat);
         }
+        if (st.two_player_mode) {
+            double t0 = 0.5 * (vals[0] + vals[2]);
+            double t1 = 0.5 * (vals[1] + vals[3]);
+            double u0 = std::tanh(t0 - t1);
+            return {u0, -u0, u0, -u0};
+        }
         return vals;
     }
 };
@@ -423,6 +518,17 @@ struct AdamOptimizer {
     }
 };
 
+// Teammate-protection logit adjustment for 2-Player Classic mode
+inline double two_player_logit_adjustment(const GameState& st, int p, int pl_id, const TurnContext& ctx) {
+    if (!st.two_player_mode) return 0.0;
+    int mate = p ^ 2;
+    if (st.passed[mate]) return 0.0;
+    const Placement& pl = ENGINE.placements[pl_id];
+    int mate_kills = pl.cells.intersect_count(ctx.corners[mate]);
+    int mate_chokes = pl.ortho.intersect_count(ctx.corners[mate]);
+    return -(3.5 * (double)mate_kills + 0.8 * (double)mate_chokes);
+}
+
 struct RLModel {
     PolicyNet policy;
     ValueNet value;
@@ -435,7 +541,7 @@ struct RLModel {
     bool save(const std::string& path) const {
         std::ofstream f(path);
         if (!f) return false;
-        f << "BLOKUS_RL_V1 " << PolicyNet::IN << " " << PolicyNet::HID << " "
+        f << "BLOKUS_RL_V2 " << PolicyNet::IN << " " << PolicyNet::HID << " "
           << ValueNet::IN << " " << ValueNet::HID << "\n";
         f << std::setprecision(10);
         for (size_t i = 0; i < policy.params.size(); ++i) {
@@ -457,7 +563,8 @@ struct RLModel {
         std::string tag;
         int pin, phid, vin, vhid;
         if (!(f >> tag >> pin >> phid >> vin >> vhid)) return false;
-        if (tag != "BLOKUS_RL_V1" || pin != PolicyNet::IN || phid != PolicyNet::HID ||
+        if ((tag != "BLOKUS_RL_V2" && tag != "BLOKUS_RL_V1") ||
+            pin != PolicyNet::IN || phid != PolicyNet::HID ||
             vin != ValueNet::IN || vhid != ValueNet::HID) return false;
         for (double& x : policy.params) if (!(f >> x)) return false;
         for (double& x : value.params) if (!(f >> x)) return false;
@@ -483,7 +590,7 @@ struct RLModel {
 
         for (size_t i = 0; i < K; ++i) {
             extract_action_features(st, p, legal_moves[i], ctx, feat);
-            double z = policy.forward_fast(feat) / temperature;
+            double z = (policy.forward_fast(feat) + two_player_logit_adjustment(st, p, legal_moves[i], ctx)) / temperature;
             logits[i] = z;
             if (z > max_z) max_z = z;
         }
@@ -585,7 +692,6 @@ struct MCTSAgent {
         }
         node->player_to_move = p;
 
-        // Score all legal moves with PolicyNet and keep top_k (progressive widening)
         TurnContext ctx = build_turn_context(st, p);
         size_t K = legal.size();
         std::vector<std::pair<double, int>> scored;
@@ -594,7 +700,7 @@ struct MCTSAgent {
 
         for (size_t i = 0; i < K; ++i) {
             extract_action_features(st, p, legal[i], ctx, feat);
-            double z = model.policy.forward_fast(feat);
+            double z = model.policy.forward_fast(feat) + two_player_logit_adjustment(st, p, legal[i], ctx);
             scored.push_back({z, legal[i]});
         }
 
@@ -625,23 +731,40 @@ struct MCTSAgent {
         }
         node->expanded = true;
 
-        // Evaluate leaf board position for all 4 players via ValueNet
         return model.value.eval_all_players(st);
     }
 
-    int select_move(const GameState& root_state, int p, MoveGen& mg, std::mt19937_64& rng) const {
+    // Runs MCTS from root_state and returns (move_id, visits) sorted by visits descending.
+    // Optionally blends Dirichlet-like Gamma noise into root priors for Expert Iteration exploration.
+    std::vector<std::pair<int, int>> search_root(const GameState& root_state, int p, MoveGen& mg,
+                                                 std::mt19937_64& rng, bool add_root_noise = false) const {
         std::vector<int> legal;
         mg.generate(root_state, p, legal);
-        if (legal.empty()) return -1;
-        if (legal.size() == 1) return legal[0];
+        if (legal.empty()) return {};
+        if (legal.size() == 1) return {{legal[0], 1}};
 
         GameState st0 = root_state;
         st0.current_player = p;
 
         auto root = std::make_unique<MCTSNode>();
         expand_and_eval(root.get(), st0, mg, legal);
-        if (root->children.empty()) return -1;
-        if (root->children.size() == 1) return root->children[0]->move_id;
+        if (root->children.empty()) return {};
+        if (root->children.size() == 1) return {{root->children[0]->move_id, 1}};
+
+        if (add_root_noise) {
+            std::gamma_distribution<double> gdist(0.35, 1.0);
+            std::vector<double> dir(root->children.size());
+            double dsum = 0.0;
+            for (size_t i = 0; i < dir.size(); ++i) {
+                dir[i] = gdist(rng);
+                dsum += dir[i];
+            }
+            if (dsum > 1e-12) {
+                for (size_t i = 0; i < dir.size(); ++i) {
+                    root->children[i]->prior = 0.78 * root->children[i]->prior + 0.22 * (dir[i] / dsum);
+                }
+            }
+        }
 
         std::vector<MCTSNode*> path;
         path.reserve(64);
@@ -652,7 +775,6 @@ struct MCTSAgent {
             path.clear();
             path.push_back(cur);
 
-            // Selection
             while (cur->expanded && !cur->is_terminal && !cur->children.empty()) {
                 int act_p = cur->player_to_move;
                 double sqrt_N = std::sqrt((double)std::max(1, cur->visits));
@@ -676,7 +798,6 @@ struct MCTSAgent {
                 path.push_back(cur);
             }
 
-            // Expansion & Evaluation
             std::array<double, 4> leaf_vals;
             if (cur->is_terminal) {
                 leaf_vals = sim_st.terminal_utilities();
@@ -684,27 +805,32 @@ struct MCTSAgent {
                 leaf_vals = expand_and_eval(cur, sim_st, mg, legal);
             }
 
-            // Backpropagation
             for (MCTSNode* n : path) {
                 n->visits++;
                 for (int k = 0; k < 4; ++k) n->value_sum[k] += leaf_vals[k];
             }
         }
 
-        // Pick child with highest visit count (tie-break by Q value for root player p)
-        MCTSNode* best = root->children[0].get();
-        for (size_t i = 1; i < root->children.size(); ++i) {
-            MCTSNode* ch = root->children[i].get();
-            if (ch->visits > best->visits) {
-                best = ch;
-            } else if (ch->visits == best->visits) {
-                double q_ch = ch->visits ? (ch->value_sum[p] / ch->visits) : -1e9;
-                double q_b = best->visits ? (best->value_sum[p] / best->visits) : -1e9;
-                if (q_ch > q_b) best = ch;
-            }
+        std::sort(root->children.begin(), root->children.end(),
+                  [&](const std::unique_ptr<MCTSNode>& a, const std::unique_ptr<MCTSNode>& b) {
+                      if (a->visits != b->visits) return a->visits > b->visits;
+                      double qa = a->visits ? (a->value_sum[p] / a->visits) : -1e9;
+                      double qb = b->visits ? (b->value_sum[p] / b->visits) : -1e9;
+                      return qa > qb;
+                  });
+
+        std::vector<std::pair<int, int>> out;
+        out.reserve(root->children.size());
+        for (const auto& ch : root->children) {
+            out.push_back({ch->move_id, ch->visits});
         }
-        (void)rng;
-        return best->move_id;
+        return out;
+    }
+
+    int select_move(const GameState& root_state, int p, MoveGen& mg, std::mt19937_64& rng) const {
+        auto ranked = search_root(root_state, p, mg, rng, false);
+        if (ranked.empty()) return -1;
+        return ranked[0].first;
     }
 };
 

@@ -184,26 +184,26 @@ Our mirror-match simulations (600 games per strategy) proved that Blokus has a s
 
 ## 8. What Self-Play Reinforcement Learning Independently Discovered
 
-To verify whether these human principles emerge without hand-coding, we trained a 4-player neural agent ([src/rl_agent.hpp](src/rl_agent.hpp), [src/train_rl.cpp](src/train_rl.cpp)) **from random weights via pure self-play + historical-league PPO**—never showing it `Phase Tactician` during training.
+To verify whether these human principles emerge without hand-coding, we trained a 4-player neural agent ([src/rl_agent.hpp](src/rl_agent.hpp), [src/train_rl.cpp](src/train_rl.cpp), `BLOKUS_RL_V2`) **from random weights via pure self-play + historical-league PPO**—never showing it `Phase Tactician` during training.
 
 ### Independent Strategic Discoveries (Top Learned Policy Sensitivities)
-Starting from 0.0% win rate (−28.2 avg score), the self-play MLP independently converged on the same core rules of this playbook:
-- **Largest pieces & early reach first:** `piece_size` (`+2.08`), `reach_from_corner` (`+1.80`), and `piece_center_score` (`+1.55`).
-- **Save the `1×1` monomino:** `played_I1` (`−1.74`) — the network learned on its own to hold `I1` in reserve.
-- **Spacious territory over raw corners:** `expand_volume_2step` (`+1.57`), `delta_own_corners` (`+1.45`), and `spacious_corners_ge2` (`+1.39`).
-- **Shed danger pentominoes early:** Strong negative weights on still holding `rem_pentominoes` (`−1.45`), `rem_has_I5` (`−1.42`), and `rem_has_U5_V5` (`−1.39`).
+Starting from 0.0% win rate (−35.2 avg score), the v2 self-play MLP independently converged on the core principles of this playbook—and elevated **bitboard Voronoi territory control** into its top 3 priorities:
+- **Dump large pieces & pentominoes early:** `piece_size` (`+9.65`) and `rem_pentominoes` (`−7.82`) are the #1 and #2 strongest signals.
+- **Voronoi territory margin dominates mid-game control:** `voronoi_margin` (`+7.80`, #3 overall) and `voronoi_own_ratio` (`+6.20`, #8 overall) — claiming empty board pockets that *you* can reach in 1–3 steps faster than opponents beats raw corner counting.
+- **Prune dead corners, build spacious volume:** `dead_corners_eq0` (`−7.72`), `expand_volume_2step` (`+5.90`), `delta_own_corners` (`+5.11`), and `spacious_corners_ge2` (`+4.41`).
+- **Scoreboard pressure & opportunistic kills:** `lead_vs_best_opp` (`+7.69`), `lead_vs_table_avg` (`+7.51`), `opp_direct_kills` (`+6.41`), and `opp_avg_corners` (`−3.98`).
 
-### Adding Lookahead (4-Player Max$^n$ PUCT MCTS)
-Pairing the self-play Policy MLP and 4-player State-Value Critic with **128-simulation PUCT MCTS** produced our strongest agent overall, decisively beating 3 copies of `Phase Tactician` across balanced seats (where equal-strength parity is 25.0%):
+### Dethroning the Hand-Crafted Baseline & Scaling with PUCT MCTS
+With Voronoi territory and 2×2/1×4 pocket reachability added (`BLOKUS_RL_V2`), **even the 0-simulation 1-ply `RL-MLP`** jumped from 16.2% → **29.4%** against 3× `Phase Tactician` (and **57.8%** vs. `Phase Tactician`'s 44.3% in the 720-game balanced 6-way tournament, clearing all 21 pieces **17.9%** of the time). Pairing it with 4-player Max$^n$ PUCT MCTS pushes performance even further:
 
 | Agent | vs. 3× Phase Tactician Win % | Agent Avg Score | 3× Opponents Avg Score | Full Clear % |
 |---|---:|---:|---:|---:|
-| **RL-MLP (0 sims, 1-ply)** | 16.2% | −15.1 | −13.3 | 1.0% |
-| **RL-MCTS (64 sims)** | **31.9%** | −13.6 | −13.8 | 1.2% |
-| **RL-MCTS (128 sims)** | **44.4%** | **−9.0** | −15.1 | **7.5%** |
+| **RL-MLP v2 (0 sims, 1-ply)** | **29.4%** | −13.2 | −15.4 | 2.0% |
+| **RL-MCTS v2 (64 sims)** | **41.2%** | **−11.3** | −14.7 | **3.8%** |
+| **RL-MCTS v2 (128 sims)** | **46.9%** | −11.9 | −15.8 | 1.2% |
 
 > [!TIP]
-> **Human Lesson from MCTS:** Pure intuition (1-ply heuristics) can match or beat a 1-ply neural net, but **reading 2–3 turns ahead around contested center intersections** (what MCTS does automatically) swings scores by **+6 full squares per game**.
+> **Human Lesson from RL + MCTS:** Adding **Voronoi territory awareness** ("which empty quadrants can *I* reach in 1–3 turns before my neighbors?") accounts for a massive leap even without deep lookahead—and reading 2–3 turns ahead around contested center seams adds another **+12 to +17 percentage points** in win rate against expert opponents.
 
 ---
 
@@ -215,4 +215,4 @@ All numbers in this playbook come from [src/blokus_sim.cpp](src/blokus_sim.cpp),
 - **Experiment 4 (Ablation Study):** 2,800 games (7 variants × 400 games vs. 3× Phase Tactician)
 - **Experiment 5 (Seat-Order Mirrors):** 3,000 games (5 strategies × 600 mirror games)
 - **Piece Telemetry Pass:** 800 mixed high-level games (1,600 Phase Tactician + 800 Corner Builder player-games)
-- **Self-Play RL + MCTS Suite:** 7,680 self-play training games + 1,960 held-out evaluation games ([models/rl_4p_weights.txt](models/rl_4p_weights.txt))
+- **Self-Play RL + MCTS Suite (`BLOKUS_RL_V2`):** 5,120+ self-play PPO training games + MCTS Expert Iteration + 1,960 held-out evaluation games ([models/rl_4p_weights.txt](models/rl_4p_weights.txt))

@@ -376,7 +376,8 @@ void print_learned_feature_importance(const RLModel& model) {
         "dead_corners_eq0", "low_mobility_danger", "frontier_spread",
         "corner_center_avg", "expand_volume_2step", "exclusive_corners", "contested_corners",
         "opp_direct_kills", "opp_choke_hits", "leader_direct_kills", "leader_choke_hits",
-        "active_opps", "opp_avg_corners", "lead_vs_best_opp", "lead_vs_table_avg", "full_clear_bonus"
+        "active_opps", "opp_avg_corners", "lead_vs_best_opp", "lead_vs_table_avg", "full_clear_bonus",
+        "has_2x2_pocket", "has_1x4_lane", "voronoi_own_ratio", "voronoi_margin"
     };
 
     const double* W1 = model.policy.params.data();
@@ -470,22 +471,128 @@ void run_full_benchmarks(const RLModel& model, int num_threads) {
     print_learned_feature_importance(model);
 }
 
+struct EIStep {
+    GameState state;
+    int player;
+    std::vector<int> cand_moves;
+    std::vector<double> target_pi;
+};
+
+struct EIGameData {
+    std::vector<EIStep> steps;
+    std::vector<StateValueSample> val_samples;
+    double mean_score = 0.0;
+};
+
+EIGameData collect_ei_game(const RLModel& model, int ei_sims, MoveGen& mg, std::mt19937_64& rng) {
+    EIGameData data;
+    GameState st;
+    st.reset(false);
+    MCTSAgent mcts(model, ei_sims, 14, 1.35);
+
+    struct ValSnap { double feat[4][STATE_FEAT_DIM]; };
+    std::vector<ValSnap> snaps;
+    snaps.reserve(80);
+    std::vector<int> legal;
+    legal.reserve(1024);
+
+    int cur = 0;
+    while (st.active_players > 0) {
+        if (!st.passed[cur]) {
+            mg.generate(st, cur, legal);
+            if (legal.empty()) {
+                st.mark_pass(cur);
+            } else {
+                Bitboard all_c[4];
+                int all_cnt[4];
+                for (int k = 0; k < 4; ++k) {
+                    all_c[k] = st.open_corners(k);
+                    all_cnt[k] = all_c[k].popcount();
+                }
+                ValSnap snap;
+                for (int k = 0; k < 4; ++k) {
+                    extract_state_features(st, k, all_c, all_cnt, snap.feat[k]);
+                }
+                snaps.push_back(snap);
+
+                bool explore = (st.turns_played[cur] < 4);
+                auto ranked = mcts.search_root(st, cur, mg, rng, explore);
+                if (ranked.empty()) {
+                    st.mark_pass(cur);
+                } else {
+                    int chosen = ranked[0].first;
+                    if (ranked.size() > 1) {
+                        double vsum = 0.0;
+                        for (const auto& [mv, vis] : ranked) vsum += (double)vis;
+                        if (vsum > 0.0) {
+                            EIStep step;
+                            step.state = st;
+                            step.player = cur;
+                            step.cand_moves.reserve(ranked.size());
+                            step.target_pi.reserve(ranked.size());
+                            for (const auto& [mv, vis] : ranked) {
+                                step.cand_moves.push_back(mv);
+                                step.target_pi.push_back((double)vis / vsum);
+                            }
+                            if (explore) {
+                                std::uniform_real_distribution<double> u01(0.0, 1.0);
+                                double r = u01(rng), acc = 0.0;
+                                chosen = step.cand_moves.back();
+                                for (size_t i = 0; i < step.cand_moves.size(); ++i) {
+                                    acc += step.target_pi[i];
+                                    if (r <= acc) { chosen = step.cand_moves[i]; break; }
+                                }
+                            }
+                            data.steps.push_back(std::move(step));
+                        }
+                    }
+                    st.apply_move(cur, chosen);
+                }
+            }
+        }
+        cur = (cur + 1) & 3;
+    }
+
+    auto util = st.terminal_utilities();
+    double sc_sum = 0.0;
+    for (int p = 0; p < 4; ++p) sc_sum += st.score(p);
+    data.mean_score = sc_sum * 0.25;
+    data.val_samples.reserve(snaps.size() * 4);
+    for (const auto& s : snaps) {
+        for (int p = 0; p < 4; ++p) {
+            StateValueSample sv;
+            std::memcpy(sv.feat, s.feat[p], sizeof(sv.feat));
+            sv.target = util[p];
+            data.val_samples.push_back(sv);
+        }
+    }
+    return data;
+}
+
 int main(int argc, char** argv) {
     ENGINE.init();
 
-    int total_iters = 180;
+    int total_iters = 120;
     int batch_games = 64;
+    int ei_games = 240;
+    int ei_sims = 48;
     int num_threads = std::max(1, (int)std::thread::hardware_concurrency());
     std::string out_path = "models/rl_4p_weights.txt";
+    std::string init_path = "";
     std::string eval_only_path = "";
+    bool skip_bench = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--iters" && i + 1 < argc) total_iters = std::stoi(argv[++i]);
         else if (arg == "--batch" && i + 1 < argc) batch_games = std::stoi(argv[++i]);
+        else if (arg == "--ei-games" && i + 1 < argc) ei_games = std::stoi(argv[++i]);
+        else if (arg == "--ei-sims" && i + 1 < argc) ei_sims = std::stoi(argv[++i]);
         else if (arg == "--threads" && i + 1 < argc) num_threads = std::stoi(argv[++i]);
         else if (arg == "--out" && i + 1 < argc) out_path = argv[++i];
+        else if (arg == "--init" && i + 1 < argc) init_path = argv[++i];
         else if (arg == "--eval-only" && i + 1 < argc) eval_only_path = argv[++i];
+        else if (arg == "--skip-bench") skip_bench = true;
     }
 
     if (!eval_only_path.empty()) {
@@ -504,7 +611,15 @@ int main(int argc, char** argv) {
 
     std::mt19937_64 master_rng(20261230ULL);
     RLModel model;
-    model.init_random(master_rng);
+    if (!init_path.empty()) {
+        if (!model.load(init_path)) {
+            std::cerr << "Failed to load --init model from " << init_path << "\n";
+            return 1;
+        }
+        std::cout << "Warm-started model from " << init_path << "\n";
+    } else {
+        model.init_random(master_rng);
+    }
     RLModel best_model = model;
     double best_eval_win = -1.0;
 
@@ -512,27 +627,27 @@ int main(int argc, char** argv) {
     AdamOptimizer val_opt(ValueNet::NUM_PARAMS);
     std::vector<RLModel> league;
 
-    std::cout << "=== TRAINING 4-PLAYER BLOKUS RL AGENT (PURE SELF-PLAY PPO + CRITIC) ===\n";
-    std::cout << "Threads: " << num_threads << " | Iterations: " << total_iters
-              << " | Batch: " << batch_games << " games (" << (total_iters * batch_games)
-              << " total self-play games)\n";
-    std::cout << "Policy params: " << PolicyNet::NUM_PARAMS
-              << " | Value Critic params: " << ValueNet::NUM_PARAMS << "\n\n";
-
-    std::cout << std::left << std::setw(6) << "Iter"
-              << std::right << std::setw(8) << "Games"
-              << std::setw(9) << "Ent"
-              << std::setw(10) << "ValMSE"
-              << std::setw(10) << "SPScore"
-              << std::setw(15) << "vs3xTacWin%"
-              << std::setw(11) << "vs3xTacSc"
-              << std::setw(9) << "Time(s)" << "\n";
-    std::cout << std::string(78, '-') << "\n";
-
     auto t_start = std::chrono::steady_clock::now();
 
-    // Baseline check at Iter 0 (untrained random weights)
-    {
+    if (total_iters > 0) {
+        std::cout << "=== TRAINING 4-PLAYER BLOKUS RL AGENT (PURE SELF-PLAY PPO + CRITIC) ===\n";
+        std::cout << "Threads: " << num_threads << " | Iterations: " << total_iters
+                  << " | Batch: " << batch_games << " games (" << (total_iters * batch_games)
+                  << " total self-play games)\n";
+        std::cout << "Policy params: " << PolicyNet::NUM_PARAMS
+                  << " | Value Critic params: " << ValueNet::NUM_PARAMS << "\n\n";
+
+        std::cout << std::left << std::setw(6) << "Iter"
+                  << std::right << std::setw(8) << "Games"
+                  << std::setw(9) << "Ent"
+                  << std::setw(10) << "ValMSE"
+                  << std::setw(10) << "SPScore"
+                  << std::setw(15) << "vs3xTacWin%"
+                  << std::setw(11) << "vs3xTacSc"
+                  << std::setw(9) << "Time(s)" << "\n";
+        std::cout << std::string(78, '-') << "\n";
+
+        // Baseline check at Iter 0 (untrained random weights or warm-start checkpoint)
         auto ev = eval_1v3(model, false, 0, HeuristicType::PHASE_TACTICIAN, false, 20, num_threads, 50000ULL);
         std::cout << std::left << std::setw(6) << 0
                   << std::right << std::setw(8) << 0
@@ -713,9 +828,9 @@ int main(int argc, char** argv) {
             if (league.size() > 16) league.erase(league.begin());
         }
 
-        // Periodic held-out evaluation against 3x Phase Tactician
+        // Periodic held-out evaluation against 3x Phase Tactician (120 balanced-seat games)
         if (iter % 20 == 0 || iter == total_iters) {
-            auto ev = eval_1v3(model, false, 0, HeuristicType::PHASE_TACTICIAN, false, 20, num_threads,
+            auto ev = eval_1v3(model, false, 0, HeuristicType::PHASE_TACTICIAN, false, 30, num_threads,
                                50000ULL + iter * 131);
             double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             std::cout << std::left << std::setw(6) << iter
@@ -736,10 +851,172 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::cout << "\nSaved best checkpoint (vs 3x Phase Tactician: "
-              << std::fixed << std::setprecision(1) << best_eval_win
-              << "%) to " << out_path << "\n";
+    // Score Stage-1 best model on both 1-ply (120 games) and MCTS-64 (80 games) vs 3x Phase Tactician
+    auto s1_mlp = eval_1v3(best_model, false, 0, HeuristicType::PHASE_TACTICIAN, false, 30, num_threads, 710001ULL);
+    auto s1_mcts = eval_1v3(best_model, true, 64, HeuristicType::PHASE_TACTICIAN, false, 20, num_threads, 720001ULL);
+    double best_combined = s1_mcts.win_rate() + 0.5 * s1_mlp.win_rate();
+    std::cout << "\n[STAGE 1 BEST] MLP-1ply: " << std::fixed << std::setprecision(1)
+              << s1_mlp.win_rate() << "% (" << s1_mlp.avg_score() << ") | MCTS-64: "
+              << s1_mcts.win_rate() << "% (" << s1_mcts.avg_score() << ") | combined="
+              << best_combined << "\n" << std::flush;
 
-    run_full_benchmarks(best_model, num_threads);
+    // Stage 2: MCTS Expert Iteration (Policy Distillation + Value Refinement)
+    if (ei_games > 0) {
+        constexpr int EI_ROUNDS = 2;
+        int games_per_round = std::max(4, ei_games / EI_ROUNDS);
+        model = best_model;
+        AdamOptimizer ei_pol_opt(PolicyNet::NUM_PARAMS);
+        AdamOptimizer ei_val_opt(ValueNet::NUM_PARAMS);
+
+        std::cout << "\n=== STAGE 2: MCTS EXPERT ITERATION (" << EI_ROUNDS
+                  << " rounds x " << games_per_round << " games, " << ei_sims << " sims/move) ===\n";
+
+        for (int rnd = 1; rnd <= EI_ROUNDS; ++rnd) {
+            auto rt0 = std::chrono::steady_clock::now();
+            std::vector<EIGameData> gdata(games_per_round);
+            std::atomic<int> next_g{0};
+
+            auto ei_collect = [&](int tid) {
+                MoveGen mg;
+                std::mt19937_64 rng(master_rng() ^ (0x517cc1b727220a95ULL * (rnd * 31 + tid + 1)));
+                while (true) {
+                    int g = next_g.fetch_add(1);
+                    if (g >= games_per_round) break;
+                    gdata[g] = collect_ei_game(model, ei_sims, mg, rng);
+                }
+            };
+            std::vector<std::thread> ths;
+            for (int t = 0; t < num_threads; ++t) ths.emplace_back(ei_collect, t);
+            for (auto& th : ths) th.join();
+
+            std::vector<EIStep> ei_steps;
+            std::vector<StateValueSample> ei_vals;
+            double sc_sum = 0.0;
+            for (auto& gd : gdata) {
+                sc_sum += gd.mean_score;
+                for (auto& s : gd.steps) ei_steps.push_back(std::move(s));
+                for (auto& v : gd.val_samples) ei_vals.push_back(std::move(v));
+            }
+
+            // Distill PolicyNet via 4 epochs of cross-entropy against MCTS visit distributions pi
+            constexpr int EI_POL_EPOCHS = 4;
+            constexpr size_t POL_MB = 256;
+            std::vector<size_t> p_order(ei_steps.size());
+            std::iota(p_order.begin(), p_order.end(), 0);
+            double last_ce = 0.0;
+
+            for (int ep = 0; ep < EI_POL_EPOCHS; ++ep) {
+                std::shuffle(p_order.begin(), p_order.end(), master_rng);
+                double ce_sum = 0.0;
+                for (size_t start = 0; start < p_order.size(); start += POL_MB) {
+                    size_t end = std::min(p_order.size(), start + POL_MB);
+                    std::vector<std::vector<double>> t_grads(num_threads, std::vector<double>(PolicyNet::NUM_PARAMS, 0.0));
+                    std::vector<double> t_ce(num_threads, 0.0);
+                    std::atomic<size_t> next_k{start};
+
+                    auto dist_worker = [&](int tid) {
+                        auto& gvec = t_grads[tid];
+                        std::vector<double> logits, probs;
+                        std::vector<std::array<double, ACTION_FEAT_DIM>> feats;
+                        std::vector<std::array<double, POLICY_HIDDEN>> hids;
+                        while (true) {
+                            size_t k = next_k.fetch_add(1);
+                            if (k >= end) break;
+                            const EIStep& stp = ei_steps[p_order[k]];
+                            size_t K = stp.cand_moves.size();
+                            if (K <= 1) continue;
+                            TurnContext ctx = build_turn_context(stp.state, stp.player);
+                            logits.resize(K); probs.resize(K); feats.resize(K); hids.resize(K);
+                            double max_z = -1e18;
+                            for (size_t i = 0; i < K; ++i) {
+                                extract_action_features(stp.state, stp.player, stp.cand_moves[i], ctx, feats[i].data());
+                                double z = model.policy.forward(feats[i].data(), hids[i].data());
+                                logits[i] = z;
+                                if (z > max_z) max_z = z;
+                            }
+                            double sum_exp = 0.0;
+                            for (size_t i = 0; i < K; ++i) {
+                                probs[i] = std::exp(logits[i] - max_z);
+                                sum_exp += probs[i];
+                            }
+                            double inv = 1.0 / sum_exp;
+                            for (size_t i = 0; i < K; ++i) {
+                                probs[i] *= inv;
+                                if (stp.target_pi[i] > 1e-12) {
+                                    t_ce[tid] -= stp.target_pi[i] * std::log(std::max(1e-15, probs[i]));
+                                }
+                                double dL_dz = probs[i] - stp.target_pi[i];
+                                model.policy.backward_add(feats[i].data(), hids[i].data(), dL_dz, gvec);
+                            }
+                        }
+                    };
+                    std::vector<std::thread> pths;
+                    for (int t = 0; t < num_threads; ++t) pths.emplace_back(dist_worker, t);
+                    for (auto& th : pths) th.join();
+
+                    std::vector<double> gsum(PolicyNet::NUM_PARAMS, 0.0);
+                    double inv_mb = 1.0 / std::max<size_t>(1, end - start);
+                    for (int t = 0; t < num_threads; ++t) {
+                        ce_sum += t_ce[t];
+                        for (size_t j = 0; j < gsum.size(); ++j) gsum[j] += t_grads[t][j] * inv_mb;
+                    }
+                    ei_pol_opt.step(model.policy.params, gsum, 0.0025, 1e-4, 2.0);
+                }
+                last_ce = ce_sum / std::max<size_t>(1, ei_steps.size());
+            }
+
+            // Refine ValueNet via 4 epochs of MSE
+            constexpr int EI_VAL_EPOCHS = 4;
+            constexpr size_t VMB = 512;
+            std::vector<size_t> v_order(ei_vals.size());
+            std::iota(v_order.begin(), v_order.end(), 0);
+            double last_vmse = 0.0;
+            for (int ep = 0; ep < EI_VAL_EPOCHS; ++ep) {
+                std::shuffle(v_order.begin(), v_order.end(), master_rng);
+                double lsum = 0.0;
+                for (size_t start = 0; start < v_order.size(); start += VMB) {
+                    size_t end = std::min(v_order.size(), start + VMB);
+                    std::vector<double> vg(ValueNet::NUM_PARAMS, 0.0);
+                    for (size_t k = start; k < end; ++k) {
+                        lsum += model.value.backward_mse_add(ei_vals[v_order[k]].feat, ei_vals[v_order[k]].target, vg);
+                    }
+                    double inv_mb = 1.0 / (double)(end - start);
+                    for (double& g : vg) g *= inv_mb;
+                    ei_val_opt.step(model.value.params, vg, 0.002, 1e-4, 2.0);
+                }
+                last_vmse = 2.0 * lsum / std::max<size_t>(1, v_order.size());
+            }
+
+            auto ev_mlp = eval_1v3(model, false, 0, HeuristicType::PHASE_TACTICIAN, false, 30, num_threads, 710001ULL);
+            auto ev_mcts = eval_1v3(model, true, 64, HeuristicType::PHASE_TACTICIAN, false, 20, num_threads, 720001ULL);
+            double combined = ev_mcts.win_rate() + 0.5 * ev_mlp.win_rate();
+            double rdt = std::chrono::duration<double>(std::chrono::steady_clock::now() - rt0).count();
+
+            std::cout << "EI Round " << rnd << " | Steps: " << ei_steps.size()
+                      << " | SPSc: " << std::fixed << std::setprecision(1) << (sc_sum / games_per_round)
+                      << " | CE: " << std::setprecision(3) << last_ce
+                      << " | ValMSE: " << std::setprecision(4) << last_vmse
+                      << " | MLP-1ply: " << std::setprecision(1) << ev_mlp.win_rate() << "% (" << ev_mlp.avg_score() << ")"
+                      << " | MCTS-64: " << ev_mcts.win_rate() << "% (" << ev_mcts.avg_score() << ")"
+                      << " | comb=" << combined
+                      << " | " << rdt << "s\n" << std::flush;
+
+            if (combined > best_combined) {
+                best_combined = combined;
+                best_eval_win = ev_mlp.win_rate();
+                best_model = model;
+                best_model.save(out_path);
+                std::cout << "  -> New best model saved to " << out_path << "!\n" << std::flush;
+            }
+        }
+    }
+
+    std::cout << "\nSaved best checkpoint (combined="
+              << std::fixed << std::setprecision(1) << best_combined
+              << ") to " << out_path << "\n";
+
+    if (!skip_bench) {
+        run_full_benchmarks(best_model, num_threads);
+    }
     return 0;
 }

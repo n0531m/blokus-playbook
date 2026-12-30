@@ -89,9 +89,9 @@ struct InferredBoard {
     std::vector<Anomaly> anomalies;
 };
 
-InferredBoard parse_grid_to_state(const uint8_t grid[NUM_CELLS]) {
+InferredBoard parse_grid_to_state(const uint8_t grid[NUM_CELLS], bool two_player_mode = false) {
     InferredBoard out;
-    out.state.reset(false);
+    out.state.reset(two_player_mode);
 
     // Populate occupancy & own bitboards directly from scanned cells
     const int odr[4] = {-1, 1, 0, 0};
@@ -122,6 +122,54 @@ InferredBoard parse_grid_to_state(const uint8_t grid[NUM_CELLS]) {
     for (int p = 0; p < 4; ++p) {
         out.state.own_ortho[p] = out.state.own_ortho[p].and_not(out.state.own_cells[p]);
         out.state.own_diag[p] = out.state.own_diag[p].and_not(out.state.own_cells[p]).and_not(out.state.own_ortho[p]);
+    }
+
+    // Infer each player's physical starting corner so rotated tabletop boards score reach accurately
+    bool corner_claimed[4] = {false, false, false, false};
+    bool player_assigned[4] = {false, false, false, false};
+    for (int k = 0; k < 4; ++k) {
+        uint8_t v = grid[START_CORNER[k]];
+        if (v >= 1 && v <= 4 && !player_assigned[v - 1]) {
+            out.state.start_corner_idx[v - 1] = k;
+            player_assigned[v - 1] = true;
+            corner_claimed[k] = true;
+        }
+    }
+    for (int p = 0; p < 4; ++p) {
+        if (player_assigned[p]) continue;
+        if (out.state.own_cells[p].any()) {
+            // Find unclaimed corner closest to player's placed tiles
+            int best_k = -1, best_d = 1000000;
+            for (int k = 0; k < 4; ++k) {
+                if (corner_claimed[k]) continue;
+                int min_d = 1000000;
+                out.state.own_cells[p].for_each_bit([&](int sq) {
+                    int d = std::abs(sq / N - START_R[k]) + std::abs(sq % N - START_C[k]);
+                    if (d < min_d) min_d = d;
+                });
+                if (min_d < best_d) { best_d = min_d; best_k = k; }
+            }
+            if (best_k >= 0) {
+                out.state.start_corner_idx[p] = best_k;
+                corner_claimed[best_k] = true;
+                player_assigned[p] = true;
+            }
+        }
+    }
+    for (int p = 0; p < 4; ++p) {
+        if (player_assigned[p]) continue;
+        if (!corner_claimed[p]) {
+            out.state.start_corner_idx[p] = p;
+            corner_claimed[p] = true;
+        } else {
+            for (int k = 0; k < 4; ++k) {
+                if (!corner_claimed[k]) {
+                    out.state.start_corner_idx[p] = k;
+                    corner_claimed[k] = true;
+                    break;
+                }
+            }
+        }
     }
 
     // 4-connected component flood fill to identify exact placed polyominoes per color
@@ -176,7 +224,6 @@ InferredBoard parse_grid_to_state(const uint8_t grid[NUM_CELLS]) {
             }
         }
         out.state.remaining_squares[p] = sq_sum;
-        // If player has cells on board (even if shape had an anomaly), mark turns >= 1 so corner rule applies
         if (out.state.own_cells[p].any() && out.state.turns_played[p] == 0) {
             out.state.turns_played[p] = 1;
         }
@@ -208,7 +255,7 @@ std::vector<std::string> explain_move(const GameState& st, int p, int pl_id, con
 
     int opp_kills = 0, opp_chokes = 0;
     for (int o = 0; o < 4; ++o) {
-        if (o == p || st.passed[o]) continue;
+        if (o == p || is_teammate(st, p, o) || st.passed[o]) continue;
         opp_kills += pl.cells.intersect_count(ctx.corners[o]);
         opp_chokes += pl.ortho.intersect_count(ctx.corners[o]);
     }
@@ -320,14 +367,17 @@ WASM_EXPORT int get_piece_catalog() {
 
 // Main coach API:
 // active_player: 0=Blue, 1=Yellow, 2=Red, 3=Green
-// mcts_sims: 0 = instant RL-MLP, >0 = 4-player Max^n PUCT MCTS simulations
+// mcts_sims: 0 = instant RL-MLP, >0 = Max^n / 2P PUCT MCTS simulations
 // override_rem_mask: -1 to use auto-detected remaining mask, else 21-bit bitmask for active_player
 // start_corner_override: -1 for auto corner, or 0..3 for specific board corner on turn 0
-WASM_EXPORT int analyze_board(int active_player, int mcts_sims, int override_rem_mask, int start_corner_override) {
+// two_player_mode: 0 = 4-player FFA, 1 = 2-player Classic (Blue+Red vs Yellow+Green)
+WASM_EXPORT int analyze_board(int active_player, int mcts_sims, int override_rem_mask,
+                              int start_corner_override, int two_player_mode) {
     init_engine();
     if (active_player < 0 || active_player > 3) active_player = 0;
 
-    InferredBoard inf = parse_grid_to_state(g_grid);
+    bool is_2p = (two_player_mode != 0);
+    InferredBoard inf = parse_grid_to_state(g_grid, is_2p);
     GameState st = inf.state;
 
     if (override_rem_mask >= 0) {
@@ -346,14 +396,17 @@ WASM_EXPORT int analyze_board(int active_player, int mcts_sims, int override_rem
     std::vector<int> legal;
     if (st.turns_played[active_player] == 0 && !st.own_cells[active_player].any()) {
         std::vector<int> corners_to_try;
+        int inferred_k = st.start_corner_idx[active_player];
         if (start_corner_override >= 0 && start_corner_override < 4 && !st.occupied.get(START_CORNER[start_corner_override])) {
             corners_to_try.push_back(START_CORNER[start_corner_override]);
-        } else if (!st.occupied.get(START_CORNER[active_player])) {
-            corners_to_try.push_back(START_CORNER[active_player]);
+            st.start_corner_idx[active_player] = start_corner_override;
+        } else if (!st.occupied.get(START_CORNER[inferred_k])) {
+            corners_to_try.push_back(START_CORNER[inferred_k]);
         } else {
-            // Board rotated on table: allow any unoccupied corner
             for (int k = 0; k < 4; ++k) {
-                if (!st.occupied.get(START_CORNER[k])) corners_to_try.push_back(START_CORNER[k]);
+                if (!st.occupied.get(START_CORNER[k])) {
+                    corners_to_try.push_back(START_CORNER[k]);
+                }
             }
         }
         uint32_t mask = st.remaining_mask[active_player];
@@ -381,13 +434,12 @@ WASM_EXPORT int analyze_board(int active_player, int mcts_sims, int override_rem
     TurnContext ctx = build_turn_context(st, active_player);
 
     if (!legal.empty()) {
-        // Score all legal moves with PolicyNet
         std::vector<std::pair<double, int>> scored;
         scored.reserve(legal.size());
         double feat[ACTION_FEAT_DIM];
         for (int pl_id : legal) {
             extract_action_features(st, active_player, pl_id, ctx, feat);
-            double z = g_model.policy.forward_fast(feat);
+            double z = g_model.policy.forward_fast(feat) + two_player_logit_adjustment(st, active_player, pl_id, ctx);
             scored.push_back({z, pl_id});
         }
         std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
@@ -405,7 +457,6 @@ WASM_EXPORT int analyze_board(int active_player, int mcts_sims, int override_rem
         for (size_t i = 0; i < keep; ++i) priors[i] /= sum_exp;
 
         if (mcts_sims > 0 && keep > 1) {
-            // Run 4-Player Max^n PUCT MCTS rooted at st with these exact top-K candidates
             MCTSAgent mcts(g_model, mcts_sims, 14, 1.35);
             GameState st0 = st;
             st0.current_player = active_player;
@@ -487,6 +538,9 @@ WASM_EXPORT int analyze_board(int active_player, int mcts_sims, int override_rem
     ss << "{";
     ss << "\"legalCount\":" << legal.size() << ",";
     ss << "\"mctsSims\":" << mcts_sims << ",";
+    ss << "\"twoPlayerMode\":" << (is_2p ? "true" : "false") << ",";
+    ss << "\"startCorners\":[" << st.start_corner_idx[0] << "," << st.start_corner_idx[1] << ","
+       << st.start_corner_idx[2] << "," << st.start_corner_idx[3] << "],";
     ss << "\"remMasks\":[" << st.remaining_mask[0] << "," << st.remaining_mask[1] << ","
        << st.remaining_mask[2] << "," << st.remaining_mask[3] << "],";
     ss << "\"remSquares\":[" << st.remaining_squares[0] << "," << st.remaining_squares[1] << ","

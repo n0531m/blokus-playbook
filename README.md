@@ -4,39 +4,45 @@ A simulation-backed **Blokus Strategy Playbook**, a fast C++20 bitboard engine, 
 
 ## Contents
 
-- **[docs/](docs/)** — **Mobile Browser AR Blokus Coach** (published via GitHub Pages):
-  - Rear-camera live viewfinder (`getUserMedia`) + Photo Upload + Demo Board fallback.
-  - 4-corner draggable projective homography quad (`3×3` DLT) with adaptive white-balanced HSV 20×20 color scanning, temporal stabilization, and tap-to-edit cell correction.
-  - Color selector (**Blue / Yellow / Red / Green**) and automatic connected-component piece tracking.
-  - **Compiled WebAssembly (`docs/wasm/blokus_coach.wasm`, 230 KB):** All Blokus rules, shape recognition, embedded RL `PolicyNet`/`ValueNet` weights, and 4-player Max$^n$ PUCT MCTS run inside binary WASM — zero model weights or AI logic exposed in HTML/JS.
+- **[docs/](docs/)** — **Mobile Browser AR Blokus Coach** (installable offline PWA published via GitHub Pages, bilingual **English / Japanese**):
+  - Rear-camera live viewfinder (`getUserMedia`) with **continuous ~9 Hz perspective- & rotation-invariant 4-corner Auto-Tracking** (`QuadTracker` + Otsu/convex-hull corner detection + one-tap Manual/Auto toggle), plus Photo Upload (with Auto-Snap) and Demo Board fallback.
+  - Projective homography (`3×3` DLT), **CIE L\*a\*b\* 5-tap lighting calibration** (persisted in `localStorage`) + white-balanced HSV/Lab fallback, temporal frame stabilization, and a **5-color tap/drag paint brush** for instant cell correction.
+  - Color selector (**Blue / Yellow / Red / Green**), **4-Player FFA & 2-Player Classic (2 colors)** mode, automatic rotated-board starting-corner canonicalization, and connected-component piece tracking.
+  - **Compiled WebAssembly in a Web Worker (`docs/wasm/blokus_coach.wasm`, 244 KB + `docs/js/coach_worker.js`):** All Blokus rules, shape recognition, embedded `BLOKUS_RL_V2` `PolicyNet`/`ValueNet` weights, and Max$^n$ / 2P PUCT MCTS run off the main UI thread inside binary WASM for silky 60fps AR — zero model weights or AI logic exposed in HTML/JS.
 - **[PLAYBOOK.md](PLAYBOOK.md)** — Complete human-readable Blokus strategy guide backed by 12,500+ heuristic simulations and self-play RL feature discovery:
   - Five Golden Rules & turn-by-turn decision flowchart
   - Opening blueprints (`W5 → F5 → X5/N5`), mid-game frontier tactics, and endgame packing rules
   - Piece-by-piece danger rankings (why `O4` is stranded in 68–83% of games)
-  - 4-player vs. 2-player strategic shifts, turn-order adjustments, and RL-discovered insights
-- **[src/wasm_coach.cpp](src/wasm_coach.cpp)** & **[scripts/embed_weights.py](scripts/embed_weights.py)** — Emscripten C++20 → WebAssembly build pipeline (`make wasm`).
-- **[src/blokus_engine.hpp](src/blokus_engine.hpp)** — Shared 400-cell bitboard Blokus engine (exact 21 polyominoes, 91 unique orientations, 30,433 static placements) and heuristic bots.
-- **[src/rl_agent.hpp](src/rl_agent.hpp)** — Self-play RL + search architecture:
-  - **PolicyNet (`38 → 48 tanh + residual linear skip → 1`, 1,958 params):** Evaluates legal afterstates across phase, piece-specific hand indicators, spacious corner quality, 2-step expansion volume, frontier spread, and opponent corner pressure.
-  - **ValueNet (`24 → 48 tanh → 1`, 1,249 params):** 4-player state-value critic trained on all 4 seats at every turn.
-  - **4-Player Max$^n$ PUCT MCTS (`MCTSAgent`):** Progressive widening (`top_k = 14`) guided by `PolicyNet` priors and instant 4-player `ValueNet` leaf evaluation.
-- **[src/train_rl.cpp](src/train_rl.cpp)** — 4-thread parallel pure self-play + historical-league PPO-clip (`GAE-λ`) trainer and held-out benchmark suite (never trains against `Phase Tactician`).
-- **[models/rl_4p_weights.txt](models/rl_4p_weights.txt)** — Pretrained 4-player RL checkpoint (`45 KB`).
-- **[src/blokus_sim.cpp](src/blokus_sim.cpp)** & **[src/piece_telemetry.cpp](src/piece_telemetry.cpp)** — Heuristic tournament suite (5 experiments) and piece-level telemetry runner.
+  - 4-player vs. 2-player strategic shifts, turn-order adjustments, and RL-discovered insights (including bitboard Voronoi territory control)
+- **[src/wasm_coach.cpp](src/wasm_coach.cpp)** & **[scripts/embed_weights.py](scripts/embed_weights.py)** — Emscripten C++20 → WebAssembly build pipeline (`make wasm`, `-sENVIRONMENT=web,worker`).
+- **[src/blokus_engine.hpp](src/blokus_engine.hpp)** — Single shared 400-cell bitboard Blokus engine (exact 21 polyominoes, 91 unique orientations, 30,433 static placements, fast bitboard dilation/pocket/lane ops, 4P & 2P team utilities) used by all simulator, telemetry, RL training, and WASM targets.
+- **[src/rl_agent.hpp](src/rl_agent.hpp)** — Self-play RL + search architecture (`BLOKUS_RL_V2`):
+  - **PolicyNet (`42 → 48 tanh + residual linear skip → 1`, 2,154 params):** Evaluates legal afterstates across phase, piece-specific hand indicators, spacious corner quality, 2-step expansion volume, **3-layer bitboard Voronoi territory ratio/margin**, **2×2 pocket & 1×4 lane reachability**, frontier spread, and opponent corner pressure (teammate-aware in 2P mode).
+  - **ValueNet (`28 → 48 tanh → 1`, 1,441 params):** 4-player / zero-sum 2P state-value critic trained on all 4 seats at every turn.
+  - **Max$^n$ / 2P PUCT MCTS (`MCTSAgent`):** Progressive widening (`top_k = 14`) guided by `PolicyNet` priors and instant `ValueNet` leaf evaluation.
+- **[src/train_rl.cpp](src/train_rl.cpp)** — 4-thread parallel pure self-play + historical-league PPO-clip (`GAE-λ`) + Stage-2 MCTS Expert Iteration trainer and held-out benchmark suite (never trains against `Phase Tactician`).
+- **[models/rl_4p_weights.txt](models/rl_4p_weights.txt)** — Pretrained `BLOKUS_RL_V2` checkpoint (`50 KB`).
+- **[src/blokus_sim.cpp](src/blokus_sim.cpp)** & **[src/piece_telemetry.cpp](src/piece_telemetry.cpp)** — Heuristic tournament suite (5 experiments + `--verify-only` engine unit assertions) and piece-level telemetry runner.
 
 ## Quick Start
 
-Requires `g++` (C++20, pthreads) and `make`.
+Requires `g++` (C++20, pthreads) and `make` (plus `em++` / Emscripten for `make wasm`).
 
 ```bash
-# Compile all binaries (blokus_sim, piece_telemetry, train_rl)
+# Compile all native binaries (blokus_sim, piece_telemetry, train_rl)
 make build
 
-# Evaluate the pretrained RL-MLP and RL-MCTS agents (~45 seconds)
+# Run fast bitboard & Blokus rule invariant unit checks
+./build/blokus_sim --verify-only
+
+# Evaluate the pretrained v2 RL-MLP and RL-MCTS agents (~45 seconds)
 make eval-rl
 
-# Train a new RL agent from random weights via 4-thread self-play (~7 minutes)
+# Train a new RL agent from random weights via 4-thread self-play PPO + MCTS Expert Iteration
 make train-rl
+
+# Rebuild the browser WebAssembly coach (docs/wasm/blokus_coach.{mjs,wasm})
+make wasm
 
 # Run the heuristic 5-experiment benchmark suite (~1.5 minutes)
 make sim
@@ -45,33 +51,34 @@ make sim
 make telemetry
 ```
 
-## Headline Results
+## Headline Results (`BLOKUS_RL_V2`)
 
 ### 1. PUCT MCTS Hybrid vs. 3× Held-Out `Phase Tactician` (80 balanced-seat games each)
 *(Equal-strength 4-player baseline = **25.0%**; `Phase Tactician` was never seen during RL training.)*
 
 | Matchup | RL Win % | RL Avg Score | 3× Opponents Avg Score | RL Full Clear % |
 |---|---:|---:|---:|---:|
-| **RL-MCTS (128 sims)** vs. 3× Phase Tactician | **44.4%** | **−9.0** | −15.1 | **7.5%** |
-| **RL-MCTS (64 sims)** vs. 3× Phase Tactician | **31.9%** | **−13.6** | −13.8 | 1.2% |
-| **RL-MCTS (96 sims)** vs. 3× RL-MLP | **36.9%** | **−10.0** | −13.7 | **8.8%** |
+| **RL-MCTS (128 sims)** vs. 3× Phase Tactician | **46.9%** | **−11.9** | −15.8 | 1.2% |
+| **RL-MCTS (64 sims)** vs. 3× Phase Tactician | **41.2%** | **−11.3** | −14.7 | **3.8%** |
+| **RL-MCTS (96 sims)** vs. 3× RL-MLP | **40.6%** | **−10.1** | −13.6 | **3.8%** |
 
 ### 2. Pure 1-Ply `RL-MLP` (0 search sims) — 1-vs-3 Invasions (200 balanced-seat games each)
 
 | Matchup | RL-MLP Win % | RL-MLP Score | 3× Opponents Score | Full Clear % |
 |---|---:|---:|---:|---:|
-| **RL-MLP** vs. 3× Big-First | **82.2%** | −3.4 | −22.2 | 19.0% |
-| **RL-MLP** vs. 3× Center Rush | **50.2%** | −8.8 | −16.1 | 4.5% |
-| **RL-MLP** vs. 3× Aggressive Blocker | **49.5%** | −11.9 | −20.7 | 5.5% |
-| **RL-MLP** vs. 3× Corner Builder | **39.0%** | −9.0 | −13.4 | 5.0% |
+| **RL-MLP** vs. 3× Big-First | **92.0%** | **+3.5** | −22.4 | **38.5%** |
+| **RL-MLP** vs. 3× Aggressive Blocker | **74.5%** | **−4.7** | −21.9 | **22.5%** |
+| **RL-MLP** vs. 3× Center Rush | **72.5%** | **−2.3** | −17.3 | **21.0%** |
+| **RL-MLP** vs. 3× Corner Builder | **58.9%** | **−3.8** | −13.7 | **17.5%** |
+| **RL-MLP** vs. 3× Phase Tactician | **29.4%** | **−13.2** | −15.4 | 2.0% |
 
 ### 3. Balanced 4-Player Tournament (720 games, 480 per strategy)
 
 | Strategy | Win % | Avg Score | Avg Rem. Squares | Full Clear % | +20 (1×1 Last) % |
 |---|---:|---:|---:|---:|---:|
-| **Phase Tactician** | 57.7% | −6.5 | 9.0 | 13.8% | 9.2% |
-| **RL-MLP (Self-Play, 0 search)** | **36.1%** | **−10.7** | **11.8** | **5.6%** | **4.4%** |
-| **Corner Builder** | 23.0% | −14.2 | 14.6 | 2.3% | 1.0% |
-| **Center Rush** | 19.8% | −16.2 | 16.6 | 2.7% | 1.5% |
-| **Aggressive Blocker** | 8.7% | −20.4 | 20.4 | 0.0% | 0.0% |
-| **Big-First** | 4.7% | −24.3 | 24.3 | 0.0% | 0.0% |
+| **RL-MLP (Self-Play v2, 0 search)** | **57.8%** | **−5.1** | **8.4** | **17.9%** | **12.5%** |
+| **Phase Tactician** | 44.3% | −9.2 | 10.7 | 7.9% | 5.8% |
+| **Corner Builder** | 20.1% | −14.2 | 14.6 | 2.1% | 1.2% |
+| **Center Rush** | 14.0% | −17.5 | 17.7 | 1.0% | 0.8% |
+| **Aggressive Blocker** | 10.2% | −20.6 | 20.6 | 0.2% | 0.2% |
+| **Big-First** | 3.6% | −25.1 | 25.1 | 0.2% | 0.2% |

@@ -10,7 +10,7 @@ with src.open() as f:
     pol = [float(x) for x in f.readline().strip().split()]
     val = [float(x) for x in f.readline().strip().split()]
 
-assert header[0] == "BLOKUS_RL_V1"
+assert header[0] in ("BLOKUS_RL_V1", "BLOKUS_RL_V2"), f"Unexpected header: {header[0]}"
 pin, phid, vin, vhid = map(int, header[1:5])
 assert len(pol) == phid * pin + phid + phid + pin
 assert len(val) == vhid * vin + vhid + vhid + 1

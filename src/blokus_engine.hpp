@@ -461,8 +461,15 @@ struct GameState {
         return ws;
     }
 
-    // Normalized 4-player RL utility in roughly [-1, +1] combining win share + margin over table average
+    // Normalized RL utility in roughly [-1, +1] (4P FFA or 2P 2-color teams)
     inline std::array<double, 4> terminal_utilities() const {
+        if (two_player_mode) {
+            int t0 = score(0) + score(2);
+            int t1 = score(1) + score(3);
+            double ws0 = (t0 > t1) ? 1.0 : (t0 < t1 ? 0.0 : 0.5);
+            double u0 = 0.60 * (2.0 * ws0 - 1.0) + 0.40 * std::tanh((double)(t0 - t1) / 24.0);
+            return {u0, -u0, u0, -u0};
+        }
         auto ws = win_shares();
         double avg_sc = 0.0;
         int sc[4];
@@ -498,7 +505,7 @@ struct MoveGen {
 
         uint32_t mask = st.remaining_mask[p];
         if (st.turns_played[p] == 0) {
-            int sq = START_CORNER[p];
+            int sq = START_CORNER[st.start_corner_idx[p]];
             for (int piece = 0; piece < NUM_PIECES; ++piece) {
                 if (!(mask & (1U << piece))) continue;
                 for (int pl_id : ENGINE.placements_at[sq][piece]) {
