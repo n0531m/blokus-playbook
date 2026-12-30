@@ -14,7 +14,7 @@ Thank you for your interest in contributing! Please follow these guidelines to k
 - `make`
 - Node.js 22+ (for vision, i18n, and PWA tests)
 - Python 3 (for `scripts/embed_weights.py`)
-- Emscripten (`em++`) if rebuilding the WebAssembly coach (`make wasm`)
+- Emscripten **3.1.74** (`em++`, see `EMSDK_VERSION` in the Makefile) if rebuilding the WebAssembly coach (`make wasm`). Any change to `src/wasm_coach.cpp`, `src/rl_agent.hpp`, `src/blokus_engine.hpp`, or the weights requires re-running `make wasm` and committing `docs/wasm/` (CI verifies this).
 
 ## 3. Build & Test
 

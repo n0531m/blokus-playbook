@@ -79,10 +79,28 @@ void build_shape_lookup() {
     }
 }
 
+// Locale-neutral coaching / scan message: a stable code plus JSON-ready params.
+// Rendered to EN/JA strings in docs/js/i18n.js (DICT.*.rsn_<code> / anom_<code>).
+struct CodedMsg {
+    std::string code;
+    std::vector<std::pair<std::string, std::string>> params; // key -> raw JSON value
+};
+
+CodedMsg reason_code(const char* code) { return {code, {}}; }
+CodedMsg anomaly_code(const char* code) { return {code, {}}; }
+CodedMsg& with_int(CodedMsg& m, const char* k, int v) { m.params.push_back({k, std::to_string(v)}); return m; }
+CodedMsg& with_str(CodedMsg& m, const char* k, const std::string& v) { m.params.push_back({k, "\"" + v + "\""}); return m; }
+
+void write_coded(std::ostringstream& ss, const CodedMsg& m) {
+    ss << "{\"code\":\"" << m.code << "\"";
+    for (const auto& [k, v] : m.params) ss << ",\"" << k << "\":" << v;
+    ss << "}";
+}
+
 struct Anomaly {
     int color_id;
     std::vector<std::pair<int, int>> cells;
-    std::string reason;
+    CodedMsg reason;
 };
 
 struct CellRepair {
@@ -353,13 +371,14 @@ InferredBoard parse_grid_to_state(const uint8_t grid[NUM_CELLS], bool two_player
                 out.used_mask[bc.player] |= (1U << bc.piece_id);
                 out.state.turns_played[bc.player]++;
             } else {
-                out.anomalies.push_back({bc.player, std::move(bc.cells),
-                                         "Duplicate " + PIECE_DEFS[bc.piece_id].name + " detected"});
+                CodedMsg m = anomaly_code("duplicate_piece");
+                with_str(m, "piece", PIECE_DEFS[bc.piece_id].name);
+                out.anomalies.push_back({bc.player, std::move(bc.cells), m});
             }
         } else {
-            size_t sz = bc.cells.size();
-            out.anomalies.push_back({bc.player, std::move(bc.cells),
-                                     "Unrecognized " + std::to_string(sz) + "-cell shape"});
+            CodedMsg m = anomaly_code("unrecognized_shape");
+            with_int(m, "size", (int)bc.cells.size());
+            out.anomalies.push_back({bc.player, std::move(bc.cells), m});
         }
     }
 
@@ -385,7 +404,7 @@ InferredBoard parse_grid_to_state(const uint8_t grid[NUM_CELLS], bool two_player
     return out;
 }
 
-std::vector<std::string> explain_move(const GameState& st, int p, int pl_id, const TurnContext& ctx) {
+std::vector<CodedMsg> explain_move(const GameState& st, int p, int pl_id, const TurnContext& ctx) {
     const Placement& pl = ENGINE.placements[pl_id];
     uint32_t new_mask = st.remaining_mask[p] & ~(1U << pl.piece_id);
     int pieces_left = __builtin_popcount(new_mask);
@@ -410,43 +429,39 @@ std::vector<std::string> explain_move(const GameState& st, int p, int pl_id, con
         opp_chokes += pl.ortho.intersect_count(ctx.corners[o]);
     }
 
-    std::vector<std::string> reasons;
+    std::vector<CodedMsg> reasons;
     if (pieces_left == 0) {
-        reasons.push_back(pl.piece_id == PC_I1 ? "Full clear +20 bonus" : "Clears final piece (+15)");
+        reasons.push_back(pl.piece_id == PC_I1 ? reason_code("full_clear_mono") : reason_code("full_clear"));
     }
     if (st.turns_played[p] < 4 && pl.center_score > 6.5) {
-        reasons.push_back("Sprints toward center");
+        reasons.push_back(reason_code("center_sprint"));
     }
     if (pl.piece_id == PC_O4) {
-        reasons.push_back("Dumps high-trap 2x2 O4");
+        reasons.push_back(reason_code("dump_o4"));
     } else if (pl.piece_id == PC_U5 || pl.piece_id == PC_V5 || pl.piece_id == PC_I5) {
-        reasons.push_back("Offloads bulky " + PIECE_DEFS[pl.piece_id].name);
+        CodedMsg m = reason_code("offload_bulky");
+        reasons.push_back(with_str(m, "piece", PIECE_DEFS[pl.piece_id].name));
     }
     if (delta_c >= 2) {
-        reasons.push_back("+" + std::to_string(delta_c) + " open corners");
+        CodedMsg m = reason_code("open_corners");
+        reasons.push_back(with_int(m, "n", delta_c));
     } else if (spacious >= 5) {
-        reasons.push_back(std::to_string(spacious) + " spacious corners");
+        CodedMsg m = reason_code("spacious_corners");
+        reasons.push_back(with_int(m, "n", spacious));
     }
     if (opp_kills > 0) {
-        reasons.push_back("Steals " + std::to_string(opp_kills) + (opp_kills > 1 ? " enemy corners" : " enemy corner"));
+        CodedMsg m = reason_code("steal_corners");
+        reasons.push_back(with_int(m, "n", opp_kills));
     } else if (opp_chokes >= 2) {
-        reasons.push_back("Chokes enemy frontier");
+        reasons.push_back(reason_code("choke_frontier"));
     }
     if (reasons.empty()) {
-        reasons.push_back("Places " + std::to_string((int)pl.size) + "-sq " + PIECE_DEFS[pl.piece_id].name);
+        CodedMsg m = reason_code("places_piece");
+        with_int(m, "size", (int)pl.size);
+        reasons.push_back(with_str(m, "piece", PIECE_DEFS[pl.piece_id].name));
     }
     if (reasons.size() > 3) reasons.resize(3);
     return reasons;
-}
-
-std::string json_escape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size() + 4);
-    for (char ch : s) {
-        if (ch == '"' || ch == '\\') out.push_back('\\');
-        out.push_back(ch);
-    }
-    return out;
 }
 
 } // namespace
@@ -643,7 +658,9 @@ WASM_EXPORT int analyze_board(int active_player, int mcts_sims, int override_rem
     for (size_t i = 0; i < inf.anomalies.size(); ++i) {
         if (i) ss << ",";
         const auto& a = inf.anomalies[i];
-        ss << "{\"colorId\":" << a.color_id << ",\"reason\":\"" << json_escape(a.reason) << "\",\"cells\":[";
+        ss << "{\"colorId\":" << a.color_id << ",\"reason\":";
+        write_coded(ss, a.reason);
+        ss << ",\"cells\":[";
         for (size_t j = 0; j < a.cells.size(); ++j) {
             if (j) ss << ",";
             ss << "[" << a.cells[j].first << "," << a.cells[j].second << "]";
@@ -675,7 +692,7 @@ WASM_EXPORT int analyze_board(int active_player, int mcts_sims, int override_rem
         ss << "],\"reasons\":[";
         for (size_t r = 0; r < reasons.size(); ++r) {
             if (r) ss << ",";
-            ss << "\"" << json_escape(reasons[r]) << "\"";
+            write_coded(ss, reasons[r]);
         }
         ss << "]}";
     }

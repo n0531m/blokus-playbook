@@ -1,0 +1,14 @@
+{
+  "emscripten": "3.1.74",
+  "sources": {
+    "src/wasm_coach.cpp": "dfc2e03e842bbbac046c19d378a3cda22ed0534cfb6220f9219f5aaf0cb09834",
+    "src/rl_agent.hpp": "c74cdc43bc3a80cffd79462197f2807411dcb0c08bfe692312594cca7fdbce1c",
+    "src/blokus_engine.hpp": "efb124139a5eb64f9911179cd511ecf3b3260f2a607d22670c59daece3ea0d1f",
+    "src/embedded_weights.hpp": "d197e8a41bd8b28e9f06736a14d7c0c91412d8e45ce48472450d5dffbcc9991e",
+    "Makefile": "1f1cbfe1a8dba0991292fd2362067a5810455c53afa05f7a2e9deb0310ef4cbe"
+  },
+  "artifacts": {
+    "docs/wasm/blokus_coach.mjs": "fa1ce9531115e8f96c4b80ad01faf1f4cf92a7c1c484858406431d3a0bac4197",
+    "docs/wasm/blokus_coach.wasm": "60caa6982f12a17f2d1026ed5b50dd90e4d34dda29cba21643644893074d4e7b"
+  }
+}

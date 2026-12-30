@@ -2,7 +2,10 @@ CXX      := g++
 CXXFLAGS := -O3 -std=c++20 -pthread -Wall -Wextra
 BUILD    := build
 
-.PHONY: all build test sim telemetry train-rl eval-rl wasm clean
+.PHONY: all build test test-wasm check-wasm sim telemetry train-rl eval-rl wasm clean
+
+# Pinned Emscripten version used for the committed docs/wasm artifact (CI uses the same)
+EMSDK_VERSION := 3.1.74
 
 all: build
 
@@ -13,9 +16,10 @@ wasm:
 	@mkdir -p docs/wasm
 	em++ -O3 -std=c++20 src/wasm_coach.cpp -o docs/wasm/blokus_coach.mjs \
 		-sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createBlokusCoach \
-		-sENVIRONMENT=web,worker -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=33554432 \
+		-sENVIRONMENT=web,worker,node -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=33554432 \
 		-sEXPORTED_FUNCTIONS='["_init_engine","_get_grid_ptr","_get_probs_ptr","_get_result_ptr","_load_demo_board","_get_piece_catalog","_analyze_board"]' \
 		-sEXPORTED_RUNTIME_METHODS='["UTF8ToString","HEAPU8"]'
+	python3 scripts/wasm_build_info.py
 
 $(BUILD)/blokus_sim: src/blokus_sim.cpp src/blokus_engine.hpp
 	@mkdir -p $(BUILD)
@@ -37,6 +41,15 @@ test: $(BUILD)/blokus_sim $(BUILD)/test_wasm_coach
 	./$(BUILD)/blokus_sim --verify-only
 	./$(BUILD)/test_wasm_coach
 	node tests/test_vision.mjs
+	node tests/test_wasm_smoke.mjs
+	python3 scripts/wasm_build_info.py --check
+
+# Smoke-test only the shipped WASM artifact
+test-wasm:
+	node tests/test_wasm_smoke.mjs
+
+check-wasm:
+	python3 scripts/wasm_build_info.py --check
 
 sim: $(BUILD)/blokus_sim
 	./$(BUILD)/blokus_sim

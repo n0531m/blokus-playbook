@@ -109,7 +109,7 @@ int main() {
     for (int c = 0; c < 6; ++c) grid[0 * 20 + c] = 3; // 6-cell Red bar
     analyze_board(2, 0, -1, -1, 0);
     std::string anom_json(get_result_ptr());
-    expect_contains(anom_json, "Unrecognized 6-cell shape", "unrecognized 6-cell anomaly");
+    expect_contains(anom_json, "{\"code\":\"unrecognized_shape\",\"size\":6}", "unrecognized 6-cell anomaly code");
     std::cout << "[TEST] Shared component parser anomaly check passed.\n";
 
     // 7. Override remaining-piece bitmask (only I1 = bit 0 left)

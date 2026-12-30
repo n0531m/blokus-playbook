@@ -18,7 +18,7 @@ A simulation-backed **Blokus Strategy Playbook**, a fast C++20 bitboard engine, 
   - Opening blueprints (`W5 → F5 → X5/N5`), mid-game frontier tactics, and endgame packing rules
   - Piece-by-piece danger rankings (why `O4` is stranded in 68–83% of games)
   - 4-player vs. 2-player strategic shifts, turn-order adjustments, and RL-discovered insights (including bitboard Voronoi territory control)
-- **[src/wasm_coach.cpp](src/wasm_coach.cpp)** & **[scripts/embed_weights.py](scripts/embed_weights.py)** — Emscripten C++20 → WebAssembly build pipeline (`make wasm`, `-sENVIRONMENT=web,worker`).
+- **[src/wasm_coach.cpp](src/wasm_coach.cpp)** & **[scripts/embed_weights.py](scripts/embed_weights.py)** — Emscripten C++20 → WebAssembly build pipeline (`make wasm`, pinned Emscripten `3.1.74`, `-sENVIRONMENT=web,worker,node`). CI rebuilds `docs/wasm` reproducibly and fails if the committed binary, `docs/wasm/BUILD_INFO.json`, or the Node smoke test (`make test-wasm`) drift from source.
 - **[src/blokus_engine.hpp](src/blokus_engine.hpp)** — Single shared 400-cell bitboard Blokus engine (exact 21 polyominoes, 91 unique orientations, 30,433 static placements, fast bitboard dilation/pocket/lane ops, 4P & 2P team utilities) used by all simulator, telemetry, RL training, and WASM targets.
 - **[src/rl_agent.hpp](src/rl_agent.hpp)** — Self-play RL + search architecture (`BLOKUS_RL_V2`):
   - **PolicyNet (`42 → 48 tanh + residual linear skip → 1`, 2,154 params):** Evaluates legal afterstates across phase, piece-specific hand indicators, spacious corner quality, 2-step expansion volume, **3-layer bitboard Voronoi territory ratio/margin**, **2×2 pocket & 1×4 lane reachability**, frontier spread, and opponent corner pressure (teammate-aware in 2P mode).

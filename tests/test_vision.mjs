@@ -282,6 +282,20 @@ function fillRect(img, x0, y0, x1, y1, rgb) {
     assert.equal(typeof DICT.en[k], typeof DICT.ja[k], `Type mismatch for i18n key '${k}'`);
   }
 
+  // Every structured code emitted by the WASM coach must have EN + JA renderers
+  const coachSrc = fs.readFileSync(path.join(repoRoot, 'src/wasm_coach.cpp'), 'utf8');
+  const coded = [
+    ...[...coachSrc.matchAll(/reason_code\("(\w+)"\)/g)].map((m) => `rsn_${m[1]}`),
+    ...[...coachSrc.matchAll(/anomaly_code\("(\w+)"\)/g)].map((m) => `anom_${m[1]}`),
+  ];
+  assert.ok(coded.length >= 10, 'Expected structured reason/anomaly codes in wasm_coach.cpp');
+  for (const key of coded) {
+    assert.equal(typeof DICT.en[key], 'function', `DICT.en missing renderer '${key}'`);
+    assert.equal(typeof DICT.ja[key], 'function', `DICT.ja missing renderer '${key}'`);
+    const sample = { n: 2, size: 5, piece: 'W5' };
+    assert.ok(DICT.en[key](sample).length > 0 && DICT.ja[key](sample).length > 0, `Empty render for '${key}'`);
+  }
+
   const swSrc = fs.readFileSync(path.join(repoRoot, 'docs/sw.js'), 'utf8');
   const jsFiles = fs.readdirSync(path.join(repoRoot, 'docs/js')).filter((f) => f.endsWith('.js'));
   for (const f of jsFiles) {

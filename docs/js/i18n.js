@@ -122,6 +122,20 @@ export const DICT = {
     toastCleared: 'Board cleared.',
     toastAnomaly: (reason) => `Scan notice: ${reason}. Tap Edit to fix.`,
     toastWasmError: (msg) => `Failed to load WebAssembly engine: ${msg}`,
+    // Structured WASM coaching reasons (code -> renderer); keep in sync with src/wasm_coach.cpp
+    rsn_full_clear_mono: () => 'Full clear +20 bonus',
+    rsn_full_clear: () => 'Clears final piece (+15)',
+    rsn_center_sprint: () => 'Sprints toward center',
+    rsn_dump_o4: () => 'Dumps high-trap 2x2 O4',
+    rsn_offload_bulky: ({ piece }) => `Offloads bulky ${piece}`,
+    rsn_open_corners: ({ n }) => `+${n} open corners`,
+    rsn_spacious_corners: ({ n }) => `${n} spacious corners`,
+    rsn_steal_corners: ({ n }) => `Steals ${n} enemy corner${n === 1 ? '' : 's'}`,
+    rsn_choke_frontier: () => 'Chokes enemy frontier',
+    rsn_places_piece: ({ size, piece }) => `Places ${size}-sq ${piece}`,
+    // Structured WASM scan anomalies
+    anom_duplicate_piece: ({ piece }) => `Duplicate ${piece} detected`,
+    anom_unrecognized_shape: ({ size }) => `Unrecognized ${size}-cell shape`,
   },
 
   ja: {
@@ -243,6 +257,18 @@ export const DICT = {
     toastCleared: '盤面をクリアしました。',
     toastAnomaly: (reason) => `検出注意: ${reason}。「修正」から補正できます。`,
     toastWasmError: (msg) => `WebAssemblyエンジンの読み込みに失敗しました: ${msg}`,
+    rsn_full_clear_mono: () => '全ピース配置 +20ボーナス！',
+    rsn_full_clear: () => '全ピース配置 (+15ボーナス)',
+    rsn_center_sprint: () => '中央へ素早く展開',
+    rsn_dump_o4: () => '詰まりやすい2×2 (O4) を消化',
+    rsn_offload_bulky: ({ piece }) => `かさばる ${piece} を先に消化`,
+    rsn_open_corners: ({ n }) => `角が +${n} 増加`,
+    rsn_spacious_corners: ({ n }) => `広い角を ${n} 箇所確保`,
+    rsn_steal_corners: ({ n }) => `相手の角を ${n} 箇所ブロック`,
+    rsn_choke_frontier: () => '相手の展開ルートを圧迫',
+    rsn_places_piece: ({ size, piece }) => `${size}マス ${piece} を配置`,
+    anom_duplicate_piece: ({ piece }) => `${piece} が重複検出されました`,
+    anom_unrecognized_shape: ({ size }) => `${size}マスの不明な形を検出`,
   },
 };
 
@@ -265,27 +291,14 @@ export function saveLang(lang) {
   }
 }
 
-export function translateReason(reason, lang) {
-  if (lang !== 'ja') return reason;
-  if (reason === 'Full clear +20 bonus') return '全ピース配置 +20ボーナス！';
-  if (reason === 'Clears final piece (+15)') return '全ピース配置 (+15ボーナス)';
-  if (reason === 'Sprints toward center') return '中央へ素早く展開';
-  if (reason === 'Dumps high-trap 2x2 O4') return '詰まりやすい2×2 (O4) を消化';
-  if (reason === 'Chokes enemy frontier') return '相手の展開ルートを圧迫';
-
-  let m;
-  if ((m = reason.match(/^Offloads bulky (\w+)$/))) return `かさばる ${m[1]} を先に消化`;
-  if ((m = reason.match(/^\+(\d+) open corners$/))) return `角が +${m[1]} 増加`;
-  if ((m = reason.match(/^(\d+) spacious corners$/))) return `広い角を ${m[1]} 箇所確保`;
-  if ((m = reason.match(/^Steals (\d+) enemy corners?$/))) return `相手の角を ${m[1]} 箇所ブロック`;
-  if ((m = reason.match(/^Places (\d+)-sq (\w+)$/))) return `${m[1]}マス ${m[2]} を配置`;
-  return reason;
+// Render a structured {code, ...params} message emitted by the WASM coach.
+// kind: 'rsn' for move reasons, 'anom' for scan anomalies. Unknown codes fall back to the raw code.
+export function renderCoded(msg, lang, kind) {
+  if (!msg || typeof msg !== 'object') return String(msg ?? '');
+  const dict = DICT[lang] || DICT.en;
+  const fn = dict[`${kind}_${msg.code}`] || DICT.en[`${kind}_${msg.code}`];
+  return typeof fn === 'function' ? fn(msg) : msg.code;
 }
 
-export function translateAnomaly(reason, lang) {
-  if (lang !== 'ja') return reason;
-  let m;
-  if ((m = reason.match(/^Duplicate (\w+) detected$/))) return `${m[1]} が重複検出されました`;
-  if ((m = reason.match(/^Unrecognized (\d+)-cell shape$/))) return `${m[1]}マスの不明な形を検出`;
-  return reason;
-}
+export const translateReason = (msg, lang) => renderCoded(msg, lang, 'rsn');
+export const translateAnomaly = (msg, lang) => renderCoded(msg, lang, 'anom');
