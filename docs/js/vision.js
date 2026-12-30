@@ -109,10 +109,18 @@ function rgbToHsv(r, g, b) {
   return { h, s, v, chroma: d };
 }
 
+const CANONICAL_LAB = [
+  [92, 0, 0],     // 0: Empty white/gray tray
+  [45, 10, -52],  // 1: Blue
+  [80, -4, 72],   // 2: Yellow
+  [48, 62, 34],   // 3: Red
+  [56, -48, 32],  // 4: Green
+];
+
 function applyWhiteBalance(r, g, b, bgRgb) {
-  const gainR = bgRgb.r > 60 ? Math.min(1.4, Math.max(0.7, 220 / bgRgb.r)) : 1.0;
-  const gainG = bgRgb.g > 60 ? Math.min(1.4, Math.max(0.7, 220 / bgRgb.g)) : 1.0;
-  const gainB = bgRgb.b > 60 ? Math.min(1.4, Math.max(0.7, 220 / bgRgb.b)) : 1.0;
+  const gainR = bgRgb.r > 55 ? Math.min(1.55, Math.max(0.68, 224 / bgRgb.r)) : 1.0;
+  const gainG = bgRgb.g > 55 ? Math.min(1.55, Math.max(0.68, 224 / bgRgb.g)) : 1.0;
+  const gainB = bgRgb.b > 55 ? Math.min(1.55, Math.max(0.68, 224 / bgRgb.b)) : 1.0;
   return [
     Math.min(255, r * gainR),
     Math.min(255, g * gainG),
@@ -120,22 +128,29 @@ function applyWhiteBalance(r, g, b, bgRgb) {
   ];
 }
 
-// Classify one cell into 0=Empty, 1=Blue, 2=Yellow, 3=Red, 4=Green
-function classifyCellColor(r, g, b, satThreshold, bgRgb, calibration = null) {
+// Compute 5-class probabilities [Empty, Blue, Yellow, Red, Green] and top class for one cell
+function classifyCellProbs(r, g, b, satThreshold, bgRgb, calibration = null) {
+  const dists = [0, 0, 0, 0, 0];
+
   if (Array.isArray(calibration) && calibration.length === 5 && calibration.every((p) => Array.isArray(p))) {
     const lab = rgbToLab(r, g, b);
-    // Sensitivity slider nudges the Empty bias so users can tighten/loosen glare rejection
     const emptyBias = (satThreshold - 0.28) * 32.0;
+    dists[0] = deltaE(lab, calibration[0]) - emptyBias;
+    for (let c = 1; c < 5; c++) dists[c] = deltaE(lab, calibration[c]);
+
+    const temp = 11.0;
+    let minD = dists[0];
+    for (let c = 1; c < 5; c++) if (dists[c] < minD) minD = dists[c];
+    const probs = [0, 0, 0, 0, 0];
+    let sum = 0;
     let bestCls = 0;
-    let bestDist = deltaE(lab, calibration[0]) - emptyBias;
-    for (let c = 1; c < 5; c++) {
-      const d = deltaE(lab, calibration[c]);
-      if (d < bestDist) {
-        bestDist = d;
-        bestCls = c;
-      }
+    for (let c = 0; c < 5; c++) {
+      if (dists[c] < dists[bestCls]) bestCls = c;
+      probs[c] = Math.exp(-(dists[c] - minD) / temp);
+      sum += probs[c];
     }
-    return bestCls;
+    for (let c = 0; c < 5; c++) probs[c] /= sum;
+    return { cls: bestCls, probs, confidence: probs[bestCls] };
   }
 
   const [br, bg, bb] = applyWhiteBalance(r, g, b, bgRgb);
@@ -148,26 +163,55 @@ function classifyCellColor(r, g, b, satThreshold, bgRgb, calibration = null) {
   const effSat = isYellowish ? satThreshold * 0.72 : satThreshold;
   const minLabChroma = isYellowish ? (satThreshold * 46) : (satThreshold * 54);
 
-  if ((s < effSat && labChroma < minLabChroma) || chroma < effSat * 0.45) {
-    return 0;
-  }
-  // Allow darker shadowed Blue/Green tiles if chroma is clear
-  if (v < 0.10 || (v < 0.15 && labChroma < 18)) {
-    return 0;
+  let cls = 0;
+  const isEmptyBySat = (s < effSat && labChroma < minLabChroma) || chroma < effSat * 0.45;
+  const isEmptyByVal = v < 0.10 || (v < 0.15 && labChroma < 18);
+  if (!isEmptyBySat && !isEmptyByVal) {
+    if (h >= 330 || h < 22) cls = 3;      // Red
+    else if (h >= 22 && h < 74) cls = 2;  // Yellow
+    else if (h >= 74 && h < 174) cls = 4; // Green
+    else if (h >= 174 && h < 288) cls = 1;// Blue
+    else cls = 3;
   }
 
-  if (h >= 330 || h < 22) return 3;      // Red
-  if (h >= 22 && h < 74) return 2;       // Yellow
-  if (h >= 74 && h < 174) return 4;      // Green
-  if (h >= 174 && h < 288) return 1;     // Blue
-  return 3;
+  // Softmax probabilities from canonical Lab distances anchored to our rule decision
+  const emptyBias = (satThreshold - 0.28) * 34.0;
+  dists[0] = deltaE(lab, CANONICAL_LAB[0]) - emptyBias;
+  for (let c = 1; c < 5; c++) dists[c] = deltaE(lab, CANONICAL_LAB[c]);
+
+  // Ensure rule-chosen class is at least the minimum distance so argmax matches cls
+  let otherMin = Infinity;
+  for (let c = 0; c < 5; c++) if (c !== cls && dists[c] < otherMin) otherMin = dists[c];
+  if (dists[cls] > otherMin) {
+    dists[cls] = Math.max(0, otherMin - 2.5);
+  }
+
+  const temp = 14.0;
+  let minD = dists[0];
+  for (let c = 1; c < 5; c++) if (dists[c] < minD) minD = dists[c];
+  const probs = [0, 0, 0, 0, 0];
+  let sum = 0;
+  for (let c = 0; c < 5; c++) {
+    probs[c] = Math.exp(-(dists[c] - minD) / temp);
+    sum += probs[c];
+  }
+  for (let c = 0; c < 5; c++) probs[c] /= sum;
+
+  // Reduce confidence slightly when cell sits right near the saturation decision boundary
+  let conf = probs[cls];
+  const satMargin = Math.abs(s - effSat);
+  if (satMargin < 0.055 && labChroma < minLabChroma + 10) {
+    conf = Math.min(conf, 0.58 + satMargin * 4.0);
+  }
+  return { cls, probs, confidence: conf };
 }
 
-// Sample averaged interior 3x3 RGB for a single cell (r, c) — used by 5-tap color calibration
+// Glare-resistant 5x5 trimmed-median RGB sampler for cell (r, c):
+// Drops top ~28% brightest pixels (specular glare on translucent plastic) and bottom ~20% (groove shadows)
 export function sampleCellRgb(imageData, H, r, c) {
   const { data, width, height } = imageData;
-  const offsets = [-0.22, 0.0, 0.22];
-  let sr = 0, sg = 0, sb = 0, cnt = 0;
+  const offsets = [-0.28, -0.14, 0.0, 0.14, 0.28];
+  const samples = [];
   for (const dy of offsets) {
     for (const dx of offsets) {
       const pt = projectPoint(H, (c + 0.5 + dx) / 20, (r + 0.5 + dy) / 20);
@@ -175,47 +219,175 @@ export function sampleCellRgb(imageData, H, r, c) {
       const py = Math.round(pt.y);
       if (px >= 0 && px < width && py >= 0 && py < height) {
         const idx = (py * width + px) * 4;
-        sr += data[idx];
-        sg += data[idx + 1];
-        sb += data[idx + 2];
-        cnt++;
+        const rr = data[idx], gg = data[idx + 1], bb = data[idx + 2];
+        const l = 0.299 * rr + 0.587 * gg + 0.114 * bb;
+        samples.push({ r: rr, g: gg, b: bb, l });
       }
     }
   }
-  return cnt > 0 ? { r: sr / cnt, g: sg / cnt, b: sb / cnt } : { r: 220, g: 220, b: 220 };
+  const n = samples.length;
+  if (n === 0) return { r: 220, g: 220, b: 220 };
+  if (n <= 4) {
+    let sr = 0, sg = 0, sb = 0;
+    for (const s of samples) { sr += s.r; sg += s.g; sb += s.b; }
+    return { r: sr / n, g: sg / n, b: sb / n };
+  }
+  samples.sort((a, b) => a.l - b.l);
+  const lo = Math.floor(n * 0.20);
+  const hi = Math.max(lo + 1, Math.ceil(n * 0.72));
+  let sr = 0, sg = 0, sb = 0;
+  for (let i = lo; i < hi; i++) {
+    sr += samples[i].r;
+    sg += samples[i].g;
+    sb += samples[i].b;
+  }
+  const cnt = hi - lo;
+  return { r: sr / cnt, g: sg / cnt, b: sb / cnt };
 }
 
-// Sample 20x20 grid from an ImageData buffer using homography H (unit [0,1]^2 -> pixel coords)
-export function scanBoardFromImageData(imageData, H, satThreshold = 0.28, calibration = null) {
-  const rawRgb = new Array(400);
-  const satList = [];
+// Fit a smooth 2D per-quadrant background illumination field to compensate for uneven lighting & shadows
+function estimateQuadrantBackgrounds(rawRgb) {
+  const globalList = [];
+  const quadLists = [[], [], [], []]; // TL, TR, BL, BR
 
   for (let r = 0; r < 20; r++) {
     for (let c = 0; c < 20; c++) {
-      const avg = sampleCellRgb(imageData, H, r, c);
-      rawRgb[r * 20 + c] = avg;
-      const hsv = rgbToHsv(avg.r, avg.g, avg.b);
-      satList.push({ s: hsv.s, ...avg });
+      const rgb = rawRgb[r * 20 + c];
+      const hsv = rgbToHsv(rgb.r, rgb.g, rgb.b);
+      const item = { s: hsv.s, r: rgb.r, g: rgb.g, b: rgb.b };
+      globalList.push(item);
+      const qi = (r >= 10 ? 2 : 0) + (c >= 10 ? 1 : 0);
+      quadLists[qi].push(item);
     }
   }
 
-  // Estimate empty-board neutral background from the lowest-saturation 25% of cells
-  satList.sort((a, b) => a.s - b.s);
-  const bgCount = Math.max(10, Math.floor(satList.length * 0.25));
-  let bgr = 0, bgg = 0, bgb = 0;
-  for (let i = 0; i < bgCount; i++) {
-    bgr += satList[i].r;
-    bgg += satList[i].g;
-    bgb += satList[i].b;
-  }
-  const bgRgb = { r: bgr / bgCount, g: bgg / bgCount, b: bgb / bgCount };
+  const avgLowest = (list, frac, minCnt) => {
+    list.sort((a, b) => a.s - b.s);
+    const k = Math.max(minCnt, Math.floor(list.length * frac));
+    const medSat = list[Math.min(list.length - 1, Math.floor(k * 0.5))].s;
+    let sr = 0, sg = 0, sb = 0;
+    for (let i = 0; i < k; i++) { sr += list[i].r; sg += list[i].g; sb += list[i].b; }
+    return { r: sr / k, g: sg / k, b: sb / k, medSat };
+  };
 
-  const grid = new Uint8Array(400);
-  for (let sq = 0; sq < 400; sq++) {
-    const { r, g, b } = rawRgb[sq];
-    grid[sq] = classifyCellColor(r, g, b, satThreshold, bgRgb, calibration);
+  const globalBg = avgLowest(globalList, 0.25, 10);
+  const quadBg = quadLists.map((ql) => {
+    const q = avgLowest(ql, 0.28, 6);
+    // If a quadrant is heavily covered by colored tiles, blend safely back to global neutral white
+    if (q.medSat > 0.26) return { r: globalBg.r, g: globalBg.g, b: globalBg.b };
+    return { r: q.r, g: q.g, b: q.b };
+  });
+
+  return (r, c) => {
+    const tx = Math.max(0, Math.min(1, (c / 19 - 0.25) / 0.5));
+    const ty = Math.max(0, Math.min(1, (r / 19 - 0.25) / 0.5));
+    const topR = quadBg[0].r + (quadBg[1].r - quadBg[0].r) * tx;
+    const topG = quadBg[0].g + (quadBg[1].g - quadBg[0].g) * tx;
+    const topB = quadBg[0].b + (quadBg[1].b - quadBg[0].b) * tx;
+    const botR = quadBg[2].r + (quadBg[3].r - quadBg[2].r) * tx;
+    const botG = quadBg[2].g + (quadBg[3].g - quadBg[2].g) * tx;
+    const botB = quadBg[2].b + (quadBg[3].b - quadBg[2].b) * tx;
+    return {
+      r: topR + (botR - topR) * ty,
+      g: topG + (botG - topG) * ty,
+      b: topB + (botB - topB) * ty,
+    };
+  };
+}
+
+// Detailed 20x20 board scan returning hard grid, quantized 5-class probabilities (0..255), and per-cell confidence
+export function scanBoardDetailed(imageData, H, satThreshold = 0.28, calibration = null) {
+  const rawRgb = new Array(400);
+  for (let r = 0; r < 20; r++) {
+    for (let c = 0; c < 20; c++) {
+      rawRgb[r * 20 + c] = sampleCellRgb(imageData, H, r, c);
+    }
   }
-  return grid;
+
+  const getLocalBg = estimateQuadrantBackgrounds(rawRgb);
+  const grid = new Uint8Array(400);
+  const probs = new Uint8Array(2000);
+  const confidence = new Float32Array(400);
+
+  for (let r = 0; r < 20; r++) {
+    for (let c = 0; c < 20; c++) {
+      const sq = r * 20 + c;
+      const { r: rr, g: gg, b: bb } = rawRgb[sq];
+      const localBg = getLocalBg(r, c);
+      const res = classifyCellProbs(rr, gg, bb, satThreshold, localBg, calibration);
+      grid[sq] = res.cls;
+      confidence[sq] = res.confidence;
+      const off = sq * 5;
+      for (let k = 0; k < 5; k++) {
+        probs[off + k] = Math.max(0, Math.min(255, Math.round(res.probs[k] * 255)));
+      }
+    }
+  }
+  return { grid, probs, confidence };
+}
+
+// Backward-compatible wrapper returning only the 400-cell Uint8Array grid
+export function scanBoardFromImageData(imageData, H, satThreshold = 0.28, calibration = null) {
+  return scanBoardDetailed(imageData, H, satThreshold, calibration).grid;
+}
+
+// Hand / motion occlusion gate: pauses live board updates while a hand crosses the board or phone shakes
+export class MotionGate {
+  constructor() {
+    this.reset();
+  }
+
+  reset() {
+    this.prevSig = null;
+    this.calmFrames = 2;
+    this.occluded = false;
+  }
+
+  check(imageData, H) {
+    const { data, width, height } = imageData;
+    const sig = new Float32Array(100);
+    for (let gy = 0; gy < 10; gy++) {
+      for (let gx = 0; gx < 10; gx++) {
+        const pt = projectPoint(H, (gx + 0.5) / 10, (gy + 0.5) / 10);
+        const px = Math.round(pt.x);
+        const py = Math.round(pt.y);
+        if (px >= 0 && px < width && py >= 0 && py < height) {
+          const idx = (py * width + px) * 4;
+          sig[gy * 10 + gx] = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+        }
+      }
+    }
+
+    if (!this.prevSig) {
+      this.prevSig = sig;
+      this.calmFrames = 2;
+      this.occluded = false;
+      return { stable: true, motionScore: 0 };
+    }
+
+    let diffSum = 0;
+    let changed = 0;
+    for (let i = 0; i < 100; i++) {
+      const d = Math.abs(sig[i] - this.prevSig[i]);
+      diffSum += d;
+      if (d > 22) changed++;
+    }
+    this.prevSig = sig;
+
+    const mad = diffSum * 0.01;
+    const changedFrac = changed * 0.01;
+    if (mad > 14 || changedFrac > 0.18) {
+      this.calmFrames = 0;
+      this.occluded = true;
+      return { stable: false, motionScore: mad };
+    }
+
+    this.calmFrames++;
+    if (this.calmFrames >= 2) {
+      this.occluded = false;
+    }
+    return { stable: !this.occluded, motionScore: mad };
+  }
 }
 
 // Compute Otsu's optimal bimodal luminance threshold on a Float32Array [0..255]
@@ -731,3 +903,347 @@ export function renderSyntheticTabletop(ctx, width, height, grid, quad) {
     }
   }
 }
+
+// ============================================================================
+// Offline "Scan Spread Pieces" Silhouette Scanner (detects remaining hand)
+// ============================================================================
+
+function buildDihedralTemplates(pieceCatalog) {
+  const templates = [];
+  for (const pc of pieceCatalog) {
+    const seen = new Set();
+    const orients = [];
+    for (let flip = 0; flip < 2; flip++) {
+      for (let rot = 0; rot < 4; rot++) {
+        let cells = pc.cells.map(([r, c]) => {
+          let rr = r, cc = flip ? -c : c;
+          for (let k = 0; k < rot; k++) {
+            const nr = cc, nc = -rr;
+            rr = nr; cc = nc;
+          }
+          return [rr, cc];
+        });
+        let minR = Infinity, minC = Infinity, maxR = -Infinity, maxC = -Infinity;
+        for (const [r, c] of cells) {
+          if (r < minR) minR = r;
+          if (c < minC) minC = c;
+          if (r > maxR) maxR = r;
+          if (c > maxC) maxC = c;
+        }
+        const h = maxR - minR + 1;
+        const w = maxC - minC + 1;
+        const mask = new Uint8Array(h * w);
+        const norm = [];
+        for (const [r, c] of cells) {
+          const nr = r - minR, nc = c - minC;
+          mask[nr * w + nc] = 1;
+          norm.push(`${nr},${nc}`);
+        }
+        norm.sort();
+        const key = `${h}x${w}:${norm.join(';')}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          orients.push({ h, w, mask });
+        }
+      }
+    }
+    templates.push({ id: pc.id, name: pc.name, size: pc.size, orients });
+  }
+  return templates;
+}
+
+function morphPass(mask, w, h, dilate) {
+  const out = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const y0 = y > 0 ? y - 1 : 0;
+    const y1 = y + 1 < h ? y + 1 : h - 1;
+    for (let x = 0; x < w; x++) {
+      const x0 = x > 0 ? x - 1 : 0;
+      const x1 = x + 1 < w ? x + 1 : w - 1;
+      let val = dilate ? 0 : 1;
+      outer:
+      for (let yy = y0; yy <= y1; yy++) {
+        const ro = yy * w;
+        for (let xx = x0; xx <= x1; xx++) {
+          const p = mask[ro + xx];
+          if (dilate ? p : !p) {
+            val = dilate ? 1 : 0;
+            break outer;
+          }
+        }
+      }
+      out[y * w + x] = val;
+    }
+  }
+  return out;
+}
+
+// Match a single pixel blob against all 21 piece templates at a candidate unit-square size u
+function matchBlobAtUnitSize(blob, u, templates) {
+  const pts = blob.pts;
+  const nPts = pts.length;
+  const areaUnits = nPts / (u * u);
+  if (areaUnits < 0.45 || areaUnits > 6.6) return [];
+
+  const candidates = []; // best score per pieceId
+  const bestByPiece = new Float32Array(templates.length);
+
+  // 15 angles across [0, 90) degrees cover all 360° because dihedral templates include 90° rotations
+  for (let aIdx = 0; aIdx < 15; aIdx++) {
+    const ang = (aIdx * Math.PI) / 30;
+    const ca = Math.cos(ang), sa = Math.sin(ang);
+
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (let i = 0; i < nPts; i++) {
+      const dx = pts[i].x - blob.cx;
+      const dy = pts[i].y - blob.cy;
+      const rx = dx * ca + dy * sa;
+      const ry = -dx * sa + dy * ca;
+      if (rx < minX) minX = rx;
+      if (rx > maxX) maxX = rx;
+      if (ry < minY) minY = ry;
+      if (ry > maxY) maxY = ry;
+    }
+
+    const spanX = maxX - minX;
+    const spanY = maxY - minY;
+    const gw = Math.round(spanX / u);
+    const gh = Math.round(spanY / u);
+    if (gw < 1 || gw > 5 || gh < 1 || gh > 5) continue;
+
+    // Require tight integer grid span fit (rejects rotated boxes that overshoot by half a square)
+    const spanErr = Math.abs(spanX / u - gw) + Math.abs(spanY / u - gh);
+    if (spanErr > 0.72) continue;
+
+    const counts = new Float32Array(gw * gh);
+    const cellW = spanX / gw;
+    const cellH = spanY / gh;
+    let maxCnt = 0;
+
+    for (let i = 0; i < nPts; i++) {
+      const dx = pts[i].x - blob.cx;
+      const dy = pts[i].y - blob.cy;
+      const rx = dx * ca + dy * sa;
+      const ry = -dx * sa + dy * ca;
+      let gx = Math.floor((rx - minX) / cellW);
+      let gy = Math.floor((ry - minY) / cellH);
+      if (gx < 0) gx = 0; else if (gx >= gw) gx = gw - 1;
+      if (gy < 0) gy = 0; else if (gy >= gh) gy = gh - 1;
+      const ci = gy * gw + gx;
+      counts[ci]++;
+      if (counts[ci] > maxCnt) maxCnt = counts[ci];
+    }
+    if (maxCnt <= 0) continue;
+
+    const fillThresh = Math.max(0.32 * u * u, 0.42 * maxCnt);
+    const cellMask = new Uint8Array(gw * gh);
+    for (let i = 0; i < gw * gh; i++) {
+      if (counts[i] >= fillThresh) cellMask[i] = 1;
+    }
+
+    const spanScore = Math.exp(-spanErr * spanErr * 2.2);
+
+    for (let ti = 0; ti < templates.length; ti++) {
+      const tmpl = templates[ti];
+      const areaDiff = Math.abs(areaUnits - tmpl.size);
+      if (areaDiff > 1.15) continue;
+      const areaScore = Math.exp(-(areaDiff * areaDiff) / 0.45);
+
+      for (const ori of tmpl.orients) {
+        if (ori.w !== gw || ori.h !== gh) continue;
+        let inter = 0, uni = 0;
+        let softMatch = 0;
+        for (let i = 0; i < gw * gh; i++) {
+          const a = cellMask[i], b = ori.mask[i];
+          if (a && b) inter++;
+          if (a || b) uni++;
+          const fillFrac = Math.min(1, counts[i] / Math.max(1, maxCnt));
+          softMatch += b ? fillFrac : (1 - fillFrac);
+        }
+        const iou = uni > 0 ? inter / uni : 0;
+        const soft = softMatch / (gw * gh);
+        const totalScore = (0.58 * iou + 0.22 * soft + 0.20 * spanScore) * (0.55 + 0.45 * areaScore);
+        if (totalScore > bestByPiece[ti]) {
+          bestByPiece[ti] = totalScore;
+        }
+      }
+    }
+  }
+
+  for (let ti = 0; ti < templates.length; ti++) {
+    if (bestByPiece[ti] >= 0.56) {
+      candidates.push({ pieceIdx: ti, pieceId: templates[ti].id, name: templates[ti].name, score: bestByPiece[ti] });
+    }
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates;
+}
+
+// Segment and identify remaining Blokus pieces of targetPlayer (0=Blue..3=Green) spread flat on a table
+export function scanSpreadPiecesFromImageData(imageData, targetPlayer, pieceCatalog, satThreshold = 0.26, calibration = null) {
+  const { data, width, height } = imageData;
+  const targetCls = targetPlayer + 1;
+  const stride = Math.max(1, Math.round(Math.max(width, height) / 340));
+  const gw = Math.floor(width / stride);
+  const gh = Math.floor(height / stride);
+  const total = gw * gh;
+  if (total < 100 || !Array.isArray(pieceCatalog) || pieceCatalog.length === 0) {
+    return { detectedMask: 0, pieces: [], blobCount: 0, unmatchedCount: 0, unitSize: 0 };
+  }
+
+  // Estimate neutral tabletop background from lowest-saturation 30% of sampled pixels
+  const bgSamples = [];
+  for (let y = 0; y < gh; y += 2) {
+    const py = y * stride;
+    for (let x = 0; x < gw; x += 2) {
+      const idx = (py * width + x * stride) * 4;
+      const r = data[idx], g = data[idx + 1], b = data[idx + 2];
+      const { s } = rgbToHsv(r, g, b);
+      bgSamples.push({ s, r, g, b });
+    }
+  }
+  bgSamples.sort((a, b) => a.s - b.s);
+  const bgCnt = Math.max(20, Math.floor(bgSamples.length * 0.30));
+  let bgr = 0, bgg = 0, bgb = 0;
+  for (let i = 0; i < bgCnt; i++) {
+    bgr += bgSamples[i].r; bgg += bgSamples[i].g; bgb += bgSamples[i].b;
+  }
+  const bgRgb = { r: bgr / bgCnt, g: bgg / bgCnt, b: bgb / bgCnt };
+
+  const effSat = Math.max(0.16, satThreshold - 0.04);
+  const rawMask = new Uint8Array(total);
+  for (let y = 0; y < gh; y++) {
+    const py = y * stride;
+    const ro = y * gw;
+    for (let x = 0; x < gw; x++) {
+      const idx = (py * width + x * stride) * 4;
+      const res = classifyCellProbs(data[idx], data[idx + 1], data[idx + 2], effSat, bgRgb, calibration);
+      if (res.cls === targetCls) rawMask[ro + x] = 1;
+    }
+  }
+
+  // Close glare pinholes (dilate->erode), then remove speckles (erode->dilate)
+  const closed = morphPass(morphPass(rawMask, gw, gh, true), gw, gh, false);
+  const clean = morphPass(morphPass(closed, gw, gh, false), gw, gh, true);
+
+  // 4-connected components
+  const visited = new Uint8Array(total);
+  const queue = new Int32Array(total);
+  const minBlobPx = Math.max(14, Math.floor(total * 0.00045));
+  const maxBlobPx = Math.floor(total * 0.32);
+  const blobs = [];
+
+  for (let i = 0; i < total; i++) {
+    if (!clean[i] || visited[i]) continue;
+    let qh = 0, qt = 0;
+    queue[qt++] = i;
+    visited[i] = 1;
+    while (qh < qt) {
+      const cur = queue[qh++];
+      const x = cur % gw;
+      const y = (cur - x) / gw;
+      if (x > 0 && clean[cur - 1] && !visited[cur - 1]) { visited[cur - 1] = 1; queue[qt++] = cur - 1; }
+      if (x + 1 < gw && clean[cur + 1] && !visited[cur + 1]) { visited[cur + 1] = 1; queue[qt++] = cur + 1; }
+      if (y > 0 && clean[cur - gw] && !visited[cur - gw]) { visited[cur - gw] = 1; queue[qt++] = cur - gw; }
+      if (y + 1 < gh && clean[cur + gw] && !visited[cur + gw]) { visited[cur + gw] = 1; queue[qt++] = cur + gw; }
+    }
+    if (qt < minBlobPx || qt > maxBlobPx) continue;
+    const pts = [];
+    let sx = 0, sy = 0;
+    for (let k = 0; k < qt; k++) {
+      const c = queue[k];
+      const x = c % gw;
+      const y = (c - x) / gw;
+      pts.push({ x, y });
+      sx += x; sy += y;
+    }
+    blobs.push({ pts, area: qt, cx: sx / qt, cy: sy / qt });
+  }
+
+  if (blobs.length === 0) {
+    return { detectedMask: 0, pieces: [], blobCount: 0, unmatchedCount: 0, unitSize: 0 };
+  }
+
+  blobs.sort((a, b) => b.area - a.area);
+  if (blobs.length > 24) blobs.length = 24;
+
+  // Propose candidate global unit-square sizes u from each blob's area / k (k=1..5)
+  const rawU = [];
+  for (const b of blobs) {
+    for (let k = 1; k <= 5; k++) {
+      const u = Math.sqrt(b.area / k);
+      if (u >= 3.5 && u <= Math.min(gw, gh) * 0.45) rawU.push(u);
+    }
+  }
+  rawU.sort((a, b) => a - b);
+  const uniqU = [];
+  for (const u of rawU) {
+    if (uniqU.length === 0 || (u - uniqU[uniqU.length - 1]) / u > 0.04) {
+      uniqU.push(u);
+    }
+  }
+
+  // Pre-rank u candidates by area-integer consistency across all blobs
+  const rankedU = uniqU.map((u) => {
+    const u2 = u * u;
+    let s = 0;
+    for (const b of blobs) {
+      const r = b.area / u2;
+      const k = Math.round(r);
+      if (k < 1 || k > 5) s -= 0.4;
+      else s += Math.exp(-Math.pow((r - k) / 0.28, 2));
+    }
+    return { u, s };
+  }).sort((a, b) => b.s - a.s).slice(0, 7);
+
+  const templates = buildDihedralTemplates(pieceCatalog);
+
+  let bestSolution = { totalScore: -1, u: 0, assigned: [] };
+  for (const { u } of rankedU) {
+    const allEdges = [];
+    for (let bi = 0; bi < blobs.length; bi++) {
+      const matches = matchBlobAtUnitSize(blobs[bi], u, templates);
+      for (const m of matches) {
+        allEdges.push({ bi, ...m });
+      }
+    }
+    allEdges.sort((a, b) => b.score - a.score);
+
+    const usedBlob = new Uint8Array(blobs.length);
+    const usedPiece = new Uint8Array(templates.length);
+    const assigned = [];
+    let totalScore = 0;
+    for (const e of allEdges) {
+      if (usedBlob[e.bi] || usedPiece[e.pieceIdx]) continue;
+      usedBlob[e.bi] = 1;
+      usedPiece[e.pieceIdx] = 1;
+      assigned.push({
+        id: e.pieceId,
+        name: e.name,
+        score: e.score,
+        cx: blobs[e.bi].cx * stride,
+        cy: blobs[e.bi].cy * stride,
+      });
+      totalScore += e.score;
+    }
+
+    if (totalScore > bestSolution.totalScore) {
+      bestSolution = { totalScore, u, assigned };
+    }
+  }
+
+  let detectedMask = 0;
+  for (const p of bestSolution.assigned) {
+    detectedMask |= (1 << p.id);
+  }
+  bestSolution.assigned.sort((a, b) => a.id - b.id);
+
+  return {
+    detectedMask,
+    pieces: bestSolution.assigned,
+    blobCount: blobs.length,
+    unmatchedCount: Math.max(0, blobs.length - bestSolution.assigned.length),
+    unitSize: bestSolution.u * stride,
+  };
+}
+

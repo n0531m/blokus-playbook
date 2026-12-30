@@ -31,6 +31,9 @@ std::mt19937_64 g_rng(20261230ULL);
 // Shared 20x20 grid buffer (0=empty, 1=Blue, 2=Yellow, 3=Red, 4=Green)
 uint8_t g_grid[NUM_CELLS];
 
+// Optional per-cell 5-class probabilities (0..255, layout sq*5 + cls); all-zero = hard-locked cells
+uint8_t g_probs[NUM_CELLS * 5];
+
 // Shared UTF-8 JSON output buffer
 std::string g_result_json;
 
@@ -83,11 +86,158 @@ struct Anomaly {
     std::string reason;
 };
 
+struct CellRepair {
+    int r;
+    int c;
+    int from_cls;
+    int to_cls;
+};
+
 struct InferredBoard {
     GameState state;
     uint32_t used_mask[4] = {0, 0, 0, 0};
     std::vector<Anomaly> anomalies;
+    std::vector<CellRepair> repairs;
 };
+
+struct GridErrorSummary {
+    int num_anomalies = 0;
+    int anom_cells = 0;
+    int hand_mismatches = 0;
+    uint8_t anom_cell_flag[NUM_CELLS] = {};
+};
+
+GridErrorSummary evaluate_grid_errors(const uint8_t grid[NUM_CELLS], int active_player, int override_rem_mask) {
+    GridErrorSummary res;
+    uint8_t visited[NUM_CELLS] = {};
+    uint32_t used[4] = {0, 0, 0, 0};
+    const int odr[4] = {-1, 1, 0, 0};
+    const int odc[4] = {0, 0, -1, 1};
+
+    for (int sq = 0; sq < NUM_CELLS; ++sq) {
+        uint8_t v = grid[sq];
+        if (v < 1 || v > 4 || visited[sq]) continue;
+        int p = v - 1;
+        std::vector<std::pair<int, int>> comp;
+        std::vector<int> stack = {sq};
+        visited[sq] = 1;
+        while (!stack.empty()) {
+            int cur = stack.back();
+            stack.pop_back();
+            int r = cur / N, c = cur % N;
+            comp.push_back({r, c});
+            for (int d = 0; d < 4; ++d) {
+                int nr = r + odr[d], nc = c + odc[d];
+                if (nr >= 0 && nr < N && nc >= 0 && nc < N) {
+                    int nsq = nr * N + nc;
+                    if (!visited[nsq] && grid[nsq] == v) {
+                        visited[nsq] = 1;
+                        stack.push_back(nsq);
+                    }
+                }
+            }
+        }
+        auto it = g_shape_to_piece.find(canonical_key(comp));
+        bool is_bad = false;
+        if (it == g_shape_to_piece.end()) {
+            is_bad = true;
+        } else {
+            int pc = it->second;
+            if (used[p] & (1U << pc)) {
+                is_bad = true;
+            } else {
+                used[p] |= (1U << pc);
+                // Cross-check against scanned remaining hand if provided for active_player
+                if (override_rem_mask >= 0 && p == active_player && ((override_rem_mask & (1 << pc)) != 0)) {
+                    res.hand_mismatches++;
+                    is_bad = true;
+                }
+            }
+        }
+        if (is_bad) {
+            res.num_anomalies++;
+            res.anom_cells += (int)comp.size();
+            for (auto [r, c] : comp) res.anom_cell_flag[r * N + c] = 1;
+        }
+    }
+    return res;
+}
+
+// Greedy single-cell probabilistic rule-constrained board repair (up to 4 fixes):
+// Fixes glared centers (e.g. X5 split into four I1s), stray bleed pixels, or clipped corners
+std::vector<CellRepair> repair_grid_with_rules(uint8_t work_grid[NUM_CELLS],
+                                               const uint8_t probs[NUM_CELLS * 5],
+                                               int active_player,
+                                               int override_rem_mask) {
+    std::vector<CellRepair> repairs;
+    bool has_probs = false;
+    for (int i = 0; i < NUM_CELLS * 5; ++i) {
+        if (probs[i] != 0) { has_probs = true; break; }
+    }
+    if (!has_probs) return repairs;
+
+    const int odr[4] = {-1, 1, 0, 0};
+    const int odc[4] = {0, 0, -1, 1};
+
+    for (int step = 0; step < 4; ++step) {
+        GridErrorSummary base = evaluate_grid_errors(work_grid, active_player, override_rem_mask);
+        if (base.num_anomalies == 0) break;
+
+        uint8_t cand_mask[NUM_CELLS] = {};
+        for (int sq = 0; sq < NUM_CELLS; ++sq) {
+            if (!base.anom_cell_flag[sq]) continue;
+            cand_mask[sq] = 1;
+            int r = sq / N, c = sq % N;
+            for (int d = 0; d < 4; ++d) {
+                int nr = r + odr[d], nc = c + odc[d];
+                if (nr >= 0 && nr < N && nc >= 0 && nc < N) {
+                    cand_mask[nr * N + nc] = 1;
+                }
+            }
+        }
+
+        int best_sq = -1;
+        int best_cls = -1;
+        int best_score = -1000000;
+
+        for (int sq = 0; sq < NUM_CELLS; ++sq) {
+            if (!cand_mask[sq]) continue;
+            const uint8_t* pvec = probs + sq * 5;
+            int psum = pvec[0] + pvec[1] + pvec[2] + pvec[3] + pvec[4];
+            if (psum == 0) continue;
+
+            uint8_t old_cls = work_grid[sq];
+            if (old_cls <= 4 && pvec[old_cls] >= 245) continue;
+
+            for (int c = 0; c < 5; ++c) {
+                if (c == (int)old_cls) continue;
+                if (pvec[c] < 12) continue;
+
+                work_grid[sq] = (uint8_t)c;
+                GridErrorSummary ev = evaluate_grid_errors(work_grid, active_player, override_rem_mask);
+                work_grid[sq] = old_cls;
+
+                int d_anom = base.num_anomalies - ev.num_anomalies;
+                int d_cells = base.anom_cells - ev.anom_cells;
+                if (d_anom < 0) continue;
+                if (d_anom == 0 && d_cells <= 0) continue;
+
+                int score = d_anom * 1000 + d_cells * 60 + (int)pvec[c] * 2 - (old_cls <= 4 ? (int)pvec[old_cls] : 0);
+                if (score > best_score) {
+                    best_score = score;
+                    best_sq = sq;
+                    best_cls = c;
+                }
+            }
+        }
+
+        if (best_sq < 0) break;
+        int old_cls = (int)work_grid[best_sq];
+        work_grid[best_sq] = (uint8_t)best_cls;
+        repairs.push_back({best_sq / N, best_sq % N, old_cls, best_cls});
+    }
+    return repairs;
+}
 
 InferredBoard parse_grid_to_state(const uint8_t grid[NUM_CELLS], bool two_player_mode = false) {
     InferredBoard out;
@@ -138,7 +288,6 @@ InferredBoard parse_grid_to_state(const uint8_t grid[NUM_CELLS], bool two_player
     for (int p = 0; p < 4; ++p) {
         if (player_assigned[p]) continue;
         if (out.state.own_cells[p].any()) {
-            // Find unclaimed corner closest to player's placed tiles
             int best_k = -1, best_d = 1000000;
             for (int k = 0; k < 4; ++k) {
                 if (corner_claimed[k]) continue;
@@ -170,6 +319,15 @@ InferredBoard parse_grid_to_state(const uint8_t grid[NUM_CELLS], bool two_player
                 }
             }
         }
+    }
+
+    // Derive exact physical clockwise seat turn order from corner assignment (0=TL -> 1=TR -> 2=BR -> 3=BL)
+    int corner_owner[4] = {0, 1, 2, 3};
+    for (int p = 0; p < 4; ++p) {
+        corner_owner[out.state.start_corner_idx[p]] = p;
+    }
+    for (int k = 0; k < 4; ++k) {
+        out.state.next_player[corner_owner[k]] = corner_owner[(k + 1) & 3];
     }
 
     // 4-connected component flood fill to identify exact placed polyominoes per color
@@ -309,11 +467,16 @@ WASM_EXPORT void init_engine() {
     g_model.value.params.assign(EMBEDDED_VALUE_PARAMS, EMBEDDED_VALUE_PARAMS + ValueNet::NUM_PARAMS);
     g_mg = new MoveGen();
     std::memset(g_grid, 0, sizeof(g_grid));
+    std::memset(g_probs, 0, sizeof(g_probs));
     g_initialized = true;
 }
 
 WASM_EXPORT uint8_t* get_grid_ptr() {
     return g_grid;
+}
+
+WASM_EXPORT uint8_t* get_probs_ptr() {
+    return g_probs;
 }
 
 WASM_EXPORT const char* get_result_ptr() {
@@ -324,6 +487,7 @@ WASM_EXPORT const char* get_result_ptr() {
 WASM_EXPORT void load_demo_board() {
     init_engine();
     std::memset(g_grid, 0, sizeof(g_grid));
+    std::memset(g_probs, 0, sizeof(g_probs));
     auto place = [](uint8_t col, std::initializer_list<std::pair<int, int>> cells) {
         for (auto [r, c] : cells) g_grid[r * N + c] = col;
     };
@@ -377,7 +541,12 @@ WASM_EXPORT int analyze_board(int active_player, int mcts_sims, int override_rem
     if (active_player < 0 || active_player > 3) active_player = 0;
 
     bool is_2p = (two_player_mode != 0);
-    InferredBoard inf = parse_grid_to_state(g_grid, is_2p);
+    uint8_t work_grid[NUM_CELLS];
+    std::memcpy(work_grid, g_grid, NUM_CELLS);
+    auto repairs = repair_grid_with_rules(work_grid, g_probs, active_player, override_rem_mask);
+
+    InferredBoard inf = parse_grid_to_state(work_grid, is_2p);
+    inf.repairs = std::move(repairs);
     GameState st = inf.state;
 
     if (override_rem_mask >= 0) {
@@ -495,7 +664,7 @@ WASM_EXPORT int analyze_board(int active_player, int mcts_sims, int override_rem
                     }
                     if (!best_ch) break;
                     sim_st.apply_move(act_p, best_ch->move_id);
-                    sim_st.current_player = (act_p + 1) & 3;
+                    sim_st.current_player = sim_st.next_turn(act_p);
                     cur = best_ch;
                     path.push_back(cur);
                 }
@@ -541,11 +710,22 @@ WASM_EXPORT int analyze_board(int active_player, int mcts_sims, int override_rem
     ss << "\"twoPlayerMode\":" << (is_2p ? "true" : "false") << ",";
     ss << "\"startCorners\":[" << st.start_corner_idx[0] << "," << st.start_corner_idx[1] << ","
        << st.start_corner_idx[2] << "," << st.start_corner_idx[3] << "],";
+    ss << "\"turnOrder\":[" << st.next_player[0] << "," << st.next_player[1] << ","
+       << st.next_player[2] << "," << st.next_player[3] << "],";
     ss << "\"remMasks\":[" << st.remaining_mask[0] << "," << st.remaining_mask[1] << ","
        << st.remaining_mask[2] << "," << st.remaining_mask[3] << "],";
     ss << "\"remSquares\":[" << st.remaining_squares[0] << "," << st.remaining_squares[1] << ","
        << st.remaining_squares[2] << "," << st.remaining_squares[3] << "],";
     ss << "\"ownCorners\":" << ctx.corner_cnt[active_player] << ",";
+
+    ss << "\"repairs\":[";
+    for (size_t i = 0; i < inf.repairs.size(); ++i) {
+        if (i) ss << ",";
+        const auto& rp = inf.repairs[i];
+        ss << "{\"r\":" << rp.r << ",\"c\":" << rp.c
+           << ",\"from\":" << rp.from_cls << ",\"to\":" << rp.to_cls << "}";
+    }
+    ss << "],";
 
     ss << "\"anomalies\":[";
     for (size_t i = 0; i < inf.anomalies.size(); ++i) {

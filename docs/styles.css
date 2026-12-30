@@ -484,6 +484,31 @@ p {
   background: #facc15;
 }
 
+.track-pill.is-motion {
+  border-color: rgba(56, 189, 248, 0.55);
+}
+
+.track-pill.is-motion .track-dot {
+  background: #38bdf8;
+}
+
+.spread-scan-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 16px 2px;
+}
+
+.spread-scan-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  width: 100%;
+  border-color: rgba(96, 165, 250, 0.42);
+  background: rgba(37, 99, 235, 0.16);
+}
+
 .stage-toast {
   position: absolute;
   top: 62px;

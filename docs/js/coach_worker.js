@@ -2,6 +2,7 @@ import createBlokusCoach from '../wasm/blokus_coach.mjs';
 
 let wasm = null;
 let gridPtr = 0;
+let probsPtr = 0;
 
 self.onmessage = async (event) => {
   const msg = event.data;
@@ -12,6 +13,7 @@ self.onmessage = async (event) => {
       wasm = await createBlokusCoach();
       wasm._init_engine();
       gridPtr = wasm._get_grid_ptr();
+      probsPtr = wasm._get_probs_ptr();
       wasm._get_piece_catalog();
       const catalog = JSON.parse(wasm.UTF8ToString(wasm._get_result_ptr()));
       self.postMessage({ type: 'ready', catalog });
@@ -34,6 +36,7 @@ self.onmessage = async (event) => {
       const {
         requestId,
         grid,
+        probs = null,
         activePlayer,
         mctsSims,
         overrideMask,
@@ -42,6 +45,11 @@ self.onmessage = async (event) => {
       } = msg;
 
       wasm.HEAPU8.set(grid, gridPtr);
+      if (probs && probs.length === 2000) {
+        wasm.HEAPU8.set(probs, probsPtr);
+      } else {
+        wasm.HEAPU8.fill(0, probsPtr, probsPtr + 2000);
+      }
       const t0 = performance.now();
       wasm._analyze_board(
         activePlayer,

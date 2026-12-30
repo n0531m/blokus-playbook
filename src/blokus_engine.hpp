@@ -387,11 +387,14 @@ struct GameState {
     int turns_played[4];
     int last_piece[4];
     int start_corner_idx[4] = {0, 1, 2, 3};
+    int next_player[4] = {1, 2, 3, 0};
     bool passed[4];
     int occupied_count = 0;
     int current_player = 0;
     int active_players = 4;
     bool two_player_mode = false;
+
+    inline int next_turn(int p) const { return next_player[p]; }
 
     void reset(bool is_2p = false) {
         occupied = Bitboard{};
@@ -408,6 +411,7 @@ struct GameState {
             turns_played[p] = 0;
             last_piece[p] = -1;
             start_corner_idx[p] = p;
+            next_player[p] = (p + 1) & 3;
             passed[p] = false;
         }
     }

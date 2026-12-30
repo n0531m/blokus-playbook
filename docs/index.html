@@ -169,8 +169,9 @@
     </footer>
   </div>
 
-  <!-- Hidden file input for photo upload fallback -->
+  <!-- Hidden file inputs for board photo upload & spread-pieces capture -->
   <input type="file" id="photo-input" accept="image/*" capture="environment" hidden>
+  <input type="file" id="spread-pieces-input" accept="image/*" capture="environment" hidden>
 
   <!-- Native Modal Dialog: Pieces Inventory -->
   <dialog id="pieces-dialog" class="sheet-dialog" aria-labelledby="pieces-dialog-title">
@@ -185,6 +186,16 @@
           <line x1="6" y1="6" x2="18" y2="18"></line>
         </svg>
       </button>
+    </div>
+    <div class="spread-scan-bar">
+      <button type="button" id="btn-scan-spread" class="secondary-btn spread-scan-btn">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>
+          <circle cx="12" cy="13" r="4"></circle>
+        </svg>
+        <span data-i18n="btnScanSpread">Scan Spread Pieces</span>
+      </button>
+      <p class="setting-hint" data-i18n="scanSpreadHint">Spread remaining pieces flat (not overlapping), then snap a photo.</p>
     </div>
     <div id="pieces-grid" class="pieces-grid"></div>
     <div class="dialog-footer">

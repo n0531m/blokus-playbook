@@ -677,7 +677,7 @@ struct MCTSAgent {
                 if (!legal.empty()) return p;
                 st.mark_pass(p);
             }
-            st.current_player = (p + 1) & 3;
+            st.current_player = st.next_turn(p);
         }
         return -1;
     }
@@ -793,7 +793,7 @@ struct MCTSAgent {
                 }
                 if (!best_ch) break;
                 sim_st.apply_move(act_p, best_ch->move_id);
-                sim_st.current_player = (act_p + 1) & 3;
+                sim_st.current_player = sim_st.next_turn(act_p);
                 cur = best_ch;
                 path.push_back(cur);
             }
