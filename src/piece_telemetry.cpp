@@ -33,13 +33,14 @@ int main() {
         rotate(pod.begin(), pod.begin() + (g % 4), pod.end());
 
         int first_piece[4] = {-1, -1, -1, -1};
-        int active = 4, cur = 0;
-        while (active > 0) {
+        int cur = 0;
+        while (st.active_players > 0) {
             if (!st.passed[cur]) {
                 // Use slight opening diversity (0.65) so we see natural piece variation on turns 0..3
                 int mv = sim.choose_move(st, cur, pod[cur], 0.65);
-                if (mv == -1) { st.passed[cur] = true; active--; }
-                else {
+                if (mv == -1) {
+                    st.mark_pass(cur);
+                } else {
                     int pc = ENGINE.placements[mv].piece_id;
                     int t = st.turns_played[cur];
                     if (pod[cur] == Strategy::PHASE_TACTICIAN) {
@@ -49,7 +50,6 @@ int main() {
                         played_cnt[pc]++;
                     }
                     st.apply_move(cur, mv);
-                    if (st.remaining_mask[cur] == 0) { st.passed[cur] = true; active--; }
                 }
             }
             cur = (cur + 1) & 3;

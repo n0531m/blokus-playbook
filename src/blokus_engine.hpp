@@ -68,6 +68,31 @@ struct Bitboard {
     inline void operator|=(const Bitboard& o) {
         for (int i = 0; i < 7; ++i) w[i] |= o.w[i];
     }
+    inline bool operator==(const Bitboard& o) const {
+        for (int i = 0; i < 7; ++i) if (w[i] != o.w[i]) return false;
+        return true;
+    }
+
+    // Shift left by k bits (1 <= k <= 63), masking bits >= 400
+    inline Bitboard shift_left(int k) const {
+        Bitboard r;
+        int rk = 64 - k;
+        for (int i = 0; i < 7; ++i) {
+            r.w[i] = (w[i] << k) | (i > 0 ? (w[i - 1] >> rk) : 0ULL);
+        }
+        r.w[6] &= ((1ULL << 16) - 1ULL);
+        return r;
+    }
+
+    // Shift right by k bits (1 <= k <= 63)
+    inline Bitboard shift_right(int k) const {
+        Bitboard r;
+        int lk = 64 - k;
+        for (int i = 0; i < 7; ++i) {
+            r.w[i] = (w[i] >> k) | (i < 6 ? (w[i + 1] << lk) : 0ULL);
+        }
+        return r;
+    }
 
     template <typename Fn>
     inline void for_each_bit(Fn&& fn) const {
@@ -169,12 +194,56 @@ struct EngineData {
     int total_orientations = 0;
     int total_squares = 0;
     Bitboard ortho_neighbors[NUM_CELLS];
+    Bitboard board_mask;
+    Bitboard mask_not_col0;
+    Bitboard mask_not_col19;
     double cell_center_score[NUM_CELLS];
 
+    inline Bitboard dilate_ortho(const Bitboard& b) const {
+        return ((b & mask_not_col19).shift_left(1)) |
+               ((b & mask_not_col0).shift_right(1)) |
+               (b.shift_left(N) & board_mask) |
+               b.shift_right(N);
+    }
+
+    // Returns true if there exists an empty 2x2 square in legal_empty touching at least one corner in corners
+    inline bool has_2x2_pocket(const Bitboard& legal_empty, const Bitboard& corners) const {
+        Bitboard e1 = (legal_empty & mask_not_col0).shift_right(1);
+        Bitboard h2 = legal_empty & e1;
+        Bitboard sq_tl = h2 & h2.shift_right(N);
+        if (!sq_tl.any()) return false;
+        Bitboard sq_cov = sq_tl | sq_tl.shift_left(1) | sq_tl.shift_left(N) | sq_tl.shift_left(N + 1);
+        return sq_cov.intersects(corners);
+    }
+
+    // Returns true if there exists an empty 1x4 (horiz or vert) lane in legal_empty touching corners
+    inline bool has_1x4_lane(const Bitboard& legal_empty, const Bitboard& corners) const {
+        Bitboard h2 = legal_empty & ((legal_empty & mask_not_col0).shift_right(1));
+        Bitboard h3 = h2 & ((h2 & mask_not_col0).shift_right(1));
+        Bitboard h4 = h3 & ((h3 & mask_not_col0).shift_right(1));
+        Bitboard h4_cov;
+        if (h4.any()) {
+            h4_cov = h4 | h4.shift_left(1) | h4.shift_left(2) | h4.shift_left(3);
+        }
+        Bitboard v2 = legal_empty & legal_empty.shift_right(N);
+        Bitboard v4 = v2 & v2.shift_right(2 * N);
+        Bitboard v4_cov;
+        if (v4.any()) {
+            v4_cov = v4 | v4.shift_left(N) | v4.shift_left(2 * N) | v4.shift_left(3 * N);
+        }
+        return (h4_cov | v4_cov).intersects(corners);
+    }
+
     void init() {
+        board_mask = Bitboard{};
+        mask_not_col0 = Bitboard{};
+        mask_not_col19 = Bitboard{};
         for (int r = 0; r < N; ++r) {
             for (int c = 0; c < N; ++c) {
                 int sq = r * N + c;
+                board_mask.set(sq);
+                if (c != 0) mask_not_col0.set(sq);
+                if (c != N - 1) mask_not_col19.set(sq);
                 int xr = 2 * r - 19;
                 int xc = 2 * c - 19;
                 cell_center_score[sq] = 13.5 - 0.5 * std::sqrt((double)(xr * xr + xc * xc));
@@ -317,6 +386,7 @@ struct GameState {
     int remaining_squares[4];
     int turns_played[4];
     int last_piece[4];
+    int start_corner_idx[4] = {0, 1, 2, 3};
     bool passed[4];
     int occupied_count = 0;
     int current_player = 0;
@@ -337,6 +407,7 @@ struct GameState {
             remaining_squares[p] = 89;
             turns_played[p] = 0;
             last_piece[p] = -1;
+            start_corner_idx[p] = p;
             passed[p] = false;
         }
     }

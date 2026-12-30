@@ -1,288 +1,18 @@
+#include "blokus_engine.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
-#include <cstdint>
 #include <iomanip>
 #include <iostream>
 #include <numeric>
 #include <random>
-#include <set>
 #include <string>
-#include <tuple>
 #include <vector>
 
 using namespace std;
-
-// 20x20 Blokus board = 400 cells, represented in 7 x 64-bit words (448 bits)
-struct Bitboard {
-    uint64_t w[7] = {0, 0, 0, 0, 0, 0, 0};
-
-    inline void set(int idx) { w[idx >> 6] |= (1ULL << (idx & 63)); }
-    inline bool get(int idx) const { return (w[idx >> 6] >> (idx & 63)) & 1ULL; }
-
-    inline bool any() const {
-        return (w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6]) != 0;
-    }
-
-    inline int popcount() const {
-        return __builtin_popcountll(w[0]) + __builtin_popcountll(w[1]) +
-               __builtin_popcountll(w[2]) + __builtin_popcountll(w[3]) +
-               __builtin_popcountll(w[4]) + __builtin_popcountll(w[5]) +
-               __builtin_popcountll(w[6]);
-    }
-
-    inline bool intersects(const Bitboard& o) const {
-        return ((w[0] & o.w[0]) | (w[1] & o.w[1]) | (w[2] & o.w[2]) |
-                (w[3] & o.w[3]) | (w[4] & o.w[4]) | (w[5] & o.w[5]) |
-                (w[6] & o.w[6])) != 0;
-    }
-
-    inline int intersect_count(const Bitboard& o) const {
-        return __builtin_popcountll(w[0] & o.w[0]) +
-               __builtin_popcountll(w[1] & o.w[1]) +
-               __builtin_popcountll(w[2] & o.w[2]) +
-               __builtin_popcountll(w[3] & o.w[3]) +
-               __builtin_popcountll(w[4] & o.w[4]) +
-               __builtin_popcountll(w[5] & o.w[5]) +
-               __builtin_popcountll(w[6] & o.w[6]);
-    }
-
-    inline Bitboard operator|(const Bitboard& o) const {
-        Bitboard r;
-        for (int i = 0; i < 7; ++i) r.w[i] = w[i] | o.w[i];
-        return r;
-    }
-    inline Bitboard operator&(const Bitboard& o) const {
-        Bitboard r;
-        for (int i = 0; i < 7; ++i) r.w[i] = w[i] & o.w[i];
-        return r;
-    }
-    inline Bitboard and_not(const Bitboard& o) const {
-        Bitboard r;
-        for (int i = 0; i < 7; ++i) r.w[i] = w[i] & ~o.w[i];
-        return r;
-    }
-    inline void operator|=(const Bitboard& o) {
-        for (int i = 0; i < 7; ++i) w[i] |= o.w[i];
-    }
-
-    template <typename Fn>
-    inline void for_each_bit(Fn&& fn) const {
-        for (int i = 0; i < 7; ++i) {
-            uint64_t x = w[i];
-            while (x) {
-                int b = __builtin_ctzll(x);
-                fn((i << 6) + b);
-                x &= x - 1;
-            }
-        }
-    }
-};
-
-constexpr int N = 20;
-constexpr int NUM_CELLS = N * N;
-constexpr int NUM_PIECES = 21;
-
-struct Placement {
-    int id;
-    uint8_t piece_id;
-    uint8_t size;
-    uint8_t edge_cells;
-    uint8_t corner_intrinsic;
-    double center_score;          // Higher = closer to center (9.5, 9.5)
-    double edge_score;            // Higher = closer to board border
-    double reach_from_corner[4];  // Max Manhattan distance from each player's start corner
-    double awkwardness;           // Higher for bulky/hard-to-fit shapes (X, F, U, T, O4, P5)
-    Bitboard cells;
-    Bitboard ortho;
-    Bitboard diag;
-};
-
-struct PieceDef {
-    string name;
-    vector<pair<int, int>> cells;
-    double awkwardness;
-};
-
-// All 21 official Blokus polyominoes
-const vector<PieceDef> PIECE_DEFS = {
-    // Size 1 (index 0 = monomino)
-    {"I1", {{0,0}}, 0.00},
-    // Size 2
-    {"I2", {{0,0},{0,1}}, 0.05},
-    // Size 3
-    {"I3", {{0,0},{0,1},{0,2}}, 0.15},
-    {"V3", {{0,0},{1,0},{0,1}}, 0.20},
-    // Size 4
-    {"I4", {{0,0},{0,1},{0,2},{0,3}}, 0.30},
-    {"O4", {{0,0},{0,1},{1,0},{1,1}}, 0.75}, // 2x2 block is notably bulky late-game
-    {"T4", {{0,0},{0,1},{0,2},{1,1}}, 0.45},
-    {"L4", {{0,0},{1,0},{2,0},{2,1}}, 0.35},
-    {"Z4", {{0,0},{0,1},{1,1},{1,2}}, 0.50},
-    // Size 5 (12 pentominoes)
-    {"I5", {{0,0},{0,1},{0,2},{0,3},{0,4}}, 0.65},
-    {"L5", {{0,0},{1,0},{2,0},{3,0},{3,1}}, 0.55},
-    {"Y5", {{0,0},{1,0},{2,0},{3,0},{1,1}}, 0.60},
-    {"N5", {{0,0},{1,0},{1,1},{2,1},{3,1}}, 0.55},
-    {"P5", {{0,0},{0,1},{1,0},{1,1},{2,0}}, 0.80},
-    {"U5", {{0,0},{0,2},{1,0},{1,1},{1,2}}, 0.85},
-    {"V5", {{0,0},{1,0},{2,0},{2,1},{2,2}}, 0.75},
-    {"W5", {{0,0},{1,0},{1,1},{2,1},{2,2}}, 0.70},
-    {"X5", {{0,1},{1,0},{1,1},{1,2},{2,1}}, 1.00},
-    {"Z5", {{0,0},{0,1},{1,1},{2,1},{2,2}}, 0.70},
-    {"T5", {{0,0},{0,1},{0,2},{1,1},{2,1}}, 0.90},
-    {"F5", {{0,1},{0,2},{1,0},{1,1},{2,1}}, 0.95},
-};
-
-constexpr int START_CORNER[4] = {
-    0 * N + 0,                // P0 (Blue): top-left
-    0 * N + (N - 1),          // P1 (Yellow): top-right
-    (N - 1) * N + (N - 1),    // P2 (Red): bottom-right
-    (N - 1) * N + 0           // P3 (Green): bottom-left
-};
-constexpr int START_R[4] = {0, 0, N - 1, N - 1};
-constexpr int START_C[4] = {0, N - 1, N - 1, 0};
-
-struct EngineData {
-    vector<Placement> placements;
-    vector<int> placements_at[NUM_CELLS][NUM_PIECES];
-    int total_orientations = 0;
-    int total_squares = 0;
-    Bitboard ortho_neighbors[NUM_CELLS];
-
-    void init() {
-        for (int r = 0; r < N; ++r) {
-            for (int c = 0; c < N; ++c) {
-                int sq = r * N + c;
-                const int dr[4] = {-1, 1, 0, 0};
-                const int dc[4] = {0, 0, -1, 1};
-                for (int d = 0; d < 4; ++d) {
-                    int nr = r + dr[d], nc = c + dc[d];
-                    if (nr >= 0 && nr < N && nc >= 0 && nc < N) {
-                        ortho_neighbors[sq].set(nr * N + nc);
-                    }
-                }
-            }
-        }
-
-        placements.clear();
-        total_orientations = 0;
-        total_squares = 0;
-
-        for (int p = 0; p < NUM_PIECES; ++p) {
-            const auto& base = PIECE_DEFS[p].cells;
-            total_squares += (int)base.size();
-
-            set<vector<pair<int, int>>> unique_shapes;
-            for (int flip = 0; flip < 2; ++flip) {
-                for (int rot = 0; rot < 4; ++rot) {
-                    vector<pair<int, int>> shape;
-                    for (auto [r, c] : base) {
-                        if (flip) c = -c;
-                        for (int k = 0; k < rot; ++k) {
-                            int nr = c, nc = -r;
-                            r = nr;
-                            c = nc;
-                        }
-                        shape.push_back({r, c});
-                    }
-                    int min_r = 1e9, min_c = 1e9;
-                    for (auto [r, c] : shape) {
-                        min_r = min(min_r, r);
-                        min_c = min(min_c, c);
-                    }
-                    for (auto& [r, c] : shape) {
-                        r -= min_r;
-                        c -= min_c;
-                    }
-                    sort(shape.begin(), shape.end());
-                    unique_shapes.insert(shape);
-                }
-            }
-
-            total_orientations += (int)unique_shapes.size();
-
-            for (const auto& shape : unique_shapes) {
-                int max_r = 0, max_c = 0;
-                for (auto [r, c] : shape) {
-                    max_r = max(max_r, r);
-                    max_c = max(max_c, c);
-                }
-                for (int r0 = 0; r0 + max_r < N; ++r0) {
-                    for (int c0 = 0; c0 + max_c < N; ++c0) {
-                        Placement pl;
-                        pl.id = (int)placements.size();
-                        pl.piece_id = (uint8_t)p;
-                        pl.size = (uint8_t)shape.size();
-                        pl.awkwardness = PIECE_DEFS[p].awkwardness;
-                        pl.edge_cells = 0;
-
-                        // Compute exact integer-squared distances for 100% rotation-invariant symmetry
-                        double dist_center_sum = 0.0;
-                        double dist_edge_sum = 0.0;
-                        for (int k = 0; k < 4; ++k) pl.reach_from_corner[k] = 0.0;
-
-                        for (auto [dr, dc] : shape) {
-                            int r = r0 + dr, c = c0 + dc;
-                            int sq = r * N + c;
-                            pl.cells.set(sq);
-                            if (r == 0 || r == N - 1 || c == 0 || c == N - 1) pl.edge_cells++;
-
-                            // Use exact integer coordinates (2*r - 19, 2*c - 19) to avoid FP drift across rotations
-                            int xr = 2 * r - 19;
-                            int xc = 2 * c - 19;
-                            dist_center_sum += 0.5 * sqrt((double)(xr * xr + xc * xc));
-
-                            int min_border = min({r, N - 1 - r, c, N - 1 - c});
-                            dist_edge_sum += (double)min_border;
-
-                            for (int k = 0; k < 4; ++k) {
-                                double md = (double)(abs(r - START_R[k]) + abs(c - START_C[k]));
-                                pl.reach_from_corner[k] = max(pl.reach_from_corner[k], md);
-                            }
-                        }
-
-                        const int odr[4] = {-1, 1, 0, 0};
-                        const int odc[4] = {0, 0, -1, 1};
-                        const int ddr[4] = {-1, -1, 1, 1};
-                        const int ddc[4] = {-1, 1, -1, 1};
-
-                        for (auto [dr, dc] : shape) {
-                            int r = r0 + dr, c = c0 + dc;
-                            for (int d = 0; d < 4; ++d) {
-                                int nr = r + odr[d], nc = c + odc[d];
-                                if (nr >= 0 && nr < N && nc >= 0 && nc < N) {
-                                    pl.ortho.set(nr * N + nc);
-                                }
-                            }
-                            for (int d = 0; d < 4; ++d) {
-                                int nr = r + ddr[d], nc = c + ddc[d];
-                                if (nr >= 0 && nr < N && nc >= 0 && nc < N) {
-                                    pl.diag.set(nr * N + nc);
-                                }
-                            }
-                        }
-                        pl.ortho = pl.ortho.and_not(pl.cells);
-                        pl.diag = pl.diag.and_not(pl.cells).and_not(pl.ortho);
-                        pl.corner_intrinsic = (uint8_t)pl.diag.popcount();
-
-                        pl.center_score = 13.5 - (dist_center_sum / (double)pl.size);
-                        pl.edge_score = 9.5 - (dist_edge_sum / (double)pl.size);
-
-                        placements.push_back(pl);
-                        for (auto [dr, dc] : shape) {
-                            int sq = (r0 + dr) * N + (c0 + dc);
-                            placements_at[sq][p].push_back(pl.id);
-                        }
-                    }
-                }
-            }
-        }
-    }
-};
-
-EngineData ENGINE;
+using namespace blokus;
 
 enum class Strategy {
     RANDOM = 0,
@@ -324,110 +54,17 @@ string strategy_name(Strategy s) {
     return "Unknown";
 }
 
-struct GameState {
-    Bitboard occupied;
-    Bitboard own_cells[4];
-    Bitboard own_ortho[4];
-    Bitboard own_diag[4];
-    uint32_t remaining_mask[4];
-    int remaining_squares[4];
-    int turns_played[4];
-    int last_piece[4];
-    bool passed[4];
-    bool two_player_mode = false;
-
-    void reset(bool is_2p = false) {
-        occupied = Bitboard{};
-        two_player_mode = is_2p;
-        for (int p = 0; p < 4; ++p) {
-            own_cells[p] = Bitboard{};
-            own_ortho[p] = Bitboard{};
-            own_diag[p] = Bitboard{};
-            remaining_mask[p] = (1U << NUM_PIECES) - 1U;
-            remaining_squares[p] = 89;
-            turns_played[p] = 0;
-            last_piece[p] = -1;
-            passed[p] = false;
-        }
-    }
-
-    inline Bitboard open_corners(int p) const {
-        return own_diag[p].and_not(occupied).and_not(own_ortho[p]);
-    }
-
-    inline void apply_move(int p, int pl_id) {
-        const Placement& pl = ENGINE.placements[pl_id];
-        occupied |= pl.cells;
-        own_cells[p] |= pl.cells;
-        own_ortho[p] |= pl.ortho;
-        own_diag[p] |= pl.diag;
-        remaining_mask[p] &= ~(1U << pl.piece_id);
-        remaining_squares[p] -= pl.size;
-        turns_played[p]++;
-        last_piece[p] = pl.piece_id;
-    }
-
-    int score(int p) const {
-        if (remaining_mask[p] == 0) {
-            return (last_piece[p] == 0) ? 20 : 15;
-        }
-        return -remaining_squares[p];
-    }
-};
-
 struct Simulator {
-    vector<int> seen_stamp;
-    int cur_stamp = 1;
+    MoveGen mg;
     vector<int> legal_moves;
     mt19937_64 rng;
 
-    Simulator(uint64_t seed) : seen_stamp(ENGINE.placements.size(), 0), rng(seed) {
+    explicit Simulator(uint64_t seed) : rng(seed) {
         legal_moves.reserve(2048);
     }
 
     void generate_legal_moves(const GameState& st, int p) {
-        legal_moves.clear();
-        cur_stamp++;
-        if (cur_stamp == 0) {
-            fill(seen_stamp.begin(), seen_stamp.end(), 0);
-            cur_stamp = 1;
-        }
-
-        uint32_t mask = st.remaining_mask[p];
-        if (mask == 0) return;
-
-        if (st.turns_played[p] == 0) {
-            int sq = START_CORNER[p];
-            for (int piece = 0; piece < NUM_PIECES; ++piece) {
-                if (!(mask & (1U << piece))) continue;
-                for (int pl_id : ENGINE.placements_at[sq][piece]) {
-                    const Placement& pl = ENGINE.placements[pl_id];
-                    if (!pl.cells.intersects(st.occupied)) {
-                        legal_moves.push_back(pl_id);
-                    }
-                }
-            }
-            return;
-        }
-
-        Bitboard corners = st.open_corners(p);
-        if (!corners.any()) return;
-
-        Bitboard forbidden = st.occupied | st.own_ortho[p];
-
-        corners.for_each_bit([&](int sq) {
-            for (int piece = 0; piece < NUM_PIECES; ++piece) {
-                if (!(mask & (1U << piece))) continue;
-                for (int pl_id : ENGINE.placements_at[sq][piece]) {
-                    if (seen_stamp[pl_id] == cur_stamp) continue;
-                    seen_stamp[pl_id] = cur_stamp;
-                    const Placement& pl = ENGINE.placements[pl_id];
-                    if (!pl.cells.intersects(forbidden)) {
-                        legal_moves.push_back(pl_id);
-                    }
-                }
-            }
-        });
+        mg.generate(st, p, legal_moves);
     }
 
     // Count how many "quality" (spacious) open corners exist: each corner gets bonus weight
@@ -468,7 +105,6 @@ struct Simulator {
             }
         };
 
-        // Optional small opening exploration noise for mirror-match seat testing
         double noise = 0.0;
         if (opening_noise_scale > 0.0 && turn < 4) {
             uniform_real_distribution<double> nd(-opening_noise_scale, opening_noise_scale);
@@ -526,23 +162,17 @@ struct Simulator {
 
                 double val = 0.0;
 
-                // 1. Piece size priority (higher weight in mid/late game to empty hand)
                 double size_w = (turn < 8) ? 4.5 : 6.2;
                 val += (double)pl.size * size_w;
 
-                // 2. Phase-aware shape selection:
-                // Early (turns 0..3): DO NOT force compact X5/F5; let reach/center drive long pieces out!
-                // Mid (turns 4..11): Mild bonus to offload bulky/awkward pieces while pockets remain
                 if (turn >= 4 && turn < 12) {
                     val += pl.awkwardness * 1.0;
                 }
 
-                // 3. Save the 1x1 monomino for last (+5 bonus + emergency bridge)
-                if (use_save1 && pl.piece_id == 0 && pieces_left > 1) {
+                if (use_save1 && pl.piece_id == PC_I1 && pieces_left > 1) {
                     val -= 8.0;
                 }
 
-                // 4. Own mobility & open-space corner quality
                 if (use_mob) {
                     Bitboard new_occ = st.occupied | pl.cells;
                     Bitboard new_ortho = st.own_ortho[p] | pl.ortho;
@@ -563,7 +193,6 @@ struct Simulator {
                     }
                 }
 
-                // 5. Early diagonal sprint toward center & away from edges
                 if (use_center) {
                     if (turn < 5) {
                         val += pl.center_score * 1.15 + pl.reach_from_corner[p] * 0.55;
@@ -573,7 +202,6 @@ struct Simulator {
                     }
                 }
 
-                // 6. Opportunistic opponent blocking (gentle in 4P to avoid crab-bucket, strong in 2P)
                 if (use_block) {
                     double dk = 0.0, ch = 0.0;
                     compute_opp_block(dk, ch, true);
@@ -611,7 +239,6 @@ struct Simulator {
         for (int k = 0; k < 4; ++k) opp_corners[k] = st.open_corners(k);
         int cur_own_c = opp_corners[p].popcount();
 
-        // Exact reservoir tie-breaking within 1e-9: 100% immune to board-iteration-order bias!
         int best_move = legal_moves[0];
         double best_val = -1e18;
         int tie_count = 0;
@@ -649,39 +276,28 @@ struct Simulator {
         GameState st;
         st.reset(is_2p);
 
-        int active = 4;
         int cur = 0;
-        while (active > 0) {
+        while (st.active_players > 0) {
             if (!st.passed[cur]) {
                 int mv = choose_move(st, cur, strats[cur], opening_noise);
                 if (mv == -1) {
-                    st.passed[cur] = true;
-                    active--;
+                    st.mark_pass(cur);
                 } else {
                     st.apply_move(cur, mv);
-                    if (st.remaining_mask[cur] == 0) {
-                        st.passed[cur] = true;
-                        active--;
-                    }
                 }
             }
             cur = (cur + 1) & 3;
         }
 
         GameResult res{};
-        int best_score = -1000;
+        auto ws = st.win_shares();
         for (int p = 0; p < 4; ++p) {
             res.scores[p] = st.score(p);
             res.rem_squares[p] = st.remaining_squares[p];
             res.pieces_placed[p] = NUM_PIECES - __builtin_popcount(st.remaining_mask[p]);
             res.full_clear[p] = (st.remaining_mask[p] == 0);
-            res.mono_bonus[p] = (st.remaining_mask[p] == 0 && st.last_piece[p] == 0);
-            best_score = max(best_score, res.scores[p]);
-        }
-        int winners = 0;
-        for (int p = 0; p < 4; ++p) if (res.scores[p] == best_score) winners++;
-        for (int p = 0; p < 4; ++p) {
-            res.win_share[p] = (res.scores[p] == best_score) ? (1.0 / winners) : 0.0;
+            res.mono_bonus[p] = (st.remaining_mask[p] == 0 && st.last_piece[p] == PC_I1);
+            res.win_share[p] = ws[p];
         }
 
         res.team_scores[0] = res.scores[0] + res.scores[2];
@@ -731,16 +347,62 @@ void run_verification() {
          << ENGINE.total_orientations << " unique orientations, "
          << ENGINE.placements.size() << " board placements.\n";
 
+    // Verify bitboard dilate_ortho matches ortho_neighbors for every cell on the 20x20 grid
+    for (int sq = 0; sq < NUM_CELLS; ++sq) {
+        Bitboard single;
+        single.set(sq);
+        Bitboard dil = ENGINE.dilate_ortho(single);
+        assert(dil == ENGINE.ortho_neighbors[sq]);
+    }
+
+    // Verify pocket & lane detectors including row-wrap boundary cases (col 18/19)
+    {
+        Bitboard empty_wrap, corners;
+        empty_wrap.set(0 * N + 18);
+        empty_wrap.set(0 * N + 19);
+        empty_wrap.set(1 * N + 0);
+        empty_wrap.set(1 * N + 1);
+        corners.set(0 * N + 19);
+        assert(!ENGINE.has_1x4_lane(empty_wrap, corners));
+        assert(!ENGINE.has_2x2_pocket(empty_wrap, corners));
+
+        Bitboard sq2;
+        sq2.set(5 * N + 18); sq2.set(5 * N + 19);
+        sq2.set(6 * N + 18); sq2.set(6 * N + 19);
+        Bitboard c2; c2.set(6 * N + 19);
+        assert(ENGINE.has_2x2_pocket(sq2, c2));
+        assert(!ENGINE.has_1x4_lane(sq2, c2));
+
+        Bitboard sq2_wrap;
+        sq2_wrap.set(5 * N + 19); sq2_wrap.set(6 * N + 0);
+        sq2_wrap.set(6 * N + 19); sq2_wrap.set(7 * N + 0);
+        Bitboard cw; cw.set(5 * N + 19);
+        assert(!ENGINE.has_2x2_pocket(sq2_wrap, cw));
+
+        Bitboard lane_v;
+        for (int r = 16; r < 20; ++r) lane_v.set(r * N + 7);
+        Bitboard cv; cv.set(19 * N + 7);
+        assert(ENGINE.has_1x4_lane(lane_v, cv));
+        assert(!ENGINE.has_2x2_pocket(lane_v, cv));
+
+        Bitboard lane_h;
+        for (int c = 16; c < 20; ++c) lane_h.set(19 * N + c);
+        Bitboard ch; ch.set(19 * N + 16);
+        assert(ENGINE.has_1x4_lane(lane_h, ch));
+    }
+    cout << "[VERIFY] Bitboard shift, dilation, and pocket/lane boundary checks passed.\n";
+
     // Verify full game invariants
     Simulator sim(42);
     GameState st;
     st.reset(false);
-    int cur = 0, active = 4, moves = 0;
-    while (active > 0) {
+    int cur = 0, moves = 0;
+    while (st.active_players > 0) {
         if (!st.passed[cur]) {
             int mv = sim.choose_move(st, cur, Strategy::PHASE_TACTICIAN);
-            if (mv == -1) { st.passed[cur] = true; active--; }
-            else {
+            if (mv == -1) {
+                st.mark_pass(cur);
+            } else {
                 const Placement& pl = ENGINE.placements[mv];
                 assert(st.remaining_mask[cur] & (1U << pl.piece_id));
                 assert(!pl.cells.intersects(st.occupied));
@@ -751,7 +413,6 @@ void run_verification() {
                 }
                 st.apply_move(cur, mv);
                 moves++;
-                if (st.remaining_mask[cur] == 0) { st.passed[cur] = true; active--; }
             }
         }
         cur = (cur + 1) & 3;
@@ -759,17 +420,16 @@ void run_verification() {
     cout << "[VERIFY] Full game rule invariants passed (" << moves << " moves).\n\n";
 }
 
-int main() {
+int main(int argc, char** argv) {
     ENGINE.init();
     run_verification();
+    if (argc > 1 && string(argv[1]) == "--verify-only") {
+        return 0;
+    }
 
     Simulator sim(20261230ULL);
 
-    // =========================================================================
     // EXPERIMENT 1: Balanced 4-Player Tournament (7 Core Strategies)
-    // All C(7,4) = 35 subsets x 24 seat permutations x 2 reps = 1,680 games
-    // Each strategy plays 960 games (240 per seat)
-    // =========================================================================
     vector<Strategy> core = {
         Strategy::RANDOM,
         Strategy::BIG_FIRST,
@@ -829,9 +489,7 @@ int main() {
     }
     cout << "\n";
 
-    // =========================================================================
     // EXPERIMENT 2: 1-vs-3 Invasion Tests (240 games each, 60 per seat)
-    // =========================================================================
     cout << "=== EXPERIMENT 2: 1-vs-3 INVASION TESTS (240 games each, balanced seats) ===\n";
     vector<pair<Strategy, Strategy>> invasions = {
         {Strategy::PHASE_TACTICIAN, Strategy::BIG_FIRST},
@@ -877,9 +535,7 @@ int main() {
     }
     cout << "\n";
 
-    // =========================================================================
     // EXPERIMENT 3: 2-Player Classic Blokus (2 colors each, 300 games/pair)
-    // =========================================================================
     cout << "=== EXPERIMENT 3: 2-PLAYER CLASSIC BLOKUS (2 colors each, 300 games/pair, swapped seats) ===\n";
     vector<pair<Strategy, Strategy>> head2head = {
         {Strategy::PHASE_TACTICIAN, Strategy::CORNER_BUILDER},
@@ -921,10 +577,7 @@ int main() {
     }
     cout << "\n";
 
-    // =========================================================================
-    // EXPERIMENT 4: Ablation Study (1 Variant vs 3x Full Phase Tactician, 400 games each)
-    // Uses mild opening variety (0.4) so we test across 400 diverse board geometries!
-    // =========================================================================
+    // EXPERIMENT 4: Ablation Study
     cout << "=== EXPERIMENT 4: ABLATION STUDY (1 Variant vs 3x Full Phase Tactician, 400 games each) ===\n";
     cout << "(Control baseline = 25.0%)\n";
     vector<Strategy> ablations = {
@@ -973,9 +626,7 @@ int main() {
     }
     cout << "\n";
 
-    // =========================================================================
-    // EXPERIMENT 5: True Seat-Order Advantage (600 games per mirror with diverse openings)
-    // =========================================================================
+    // EXPERIMENT 5: Seat-Order Advantage
     cout << "=== EXPERIMENT 5: SEAT-ORDER ADVANTAGE (600 mirror games per strategy) ===\n";
     vector<pair<Strategy, double>> mirrors = {
         {Strategy::RANDOM, 0.0},
