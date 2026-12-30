@@ -169,7 +169,9 @@ struct GridErrorSummary {
     int num_anomalies = 0;
     int anom_cells = 0;
     int hand_mismatches = 0;
-    uint8_t anom_cell_flag[NUM_CELLS] = {};
+    int orphan_comps = 0;   // valid pieces not corner-chained to an anchored (start-corner) component of their colour
+    int orphan_cells = 0;
+    uint8_t anom_cell_flag[NUM_CELLS] = {};   // 1 = anomaly, 2 = orphan (repair candidates only, never reported)
 };
 
 GridErrorSummary evaluate_grid_errors(const uint8_t grid[NUM_CELLS], int active_player, int override_rem_mask) {
@@ -197,11 +199,64 @@ GridErrorSummary evaluate_grid_errors(const uint8_t grid[NUM_CELLS], int active_
             for (auto [r, c] : bc.cells) res.anom_cell_flag[r * N + c] = 1;
         }
     }
+
+    // Orphans: every legal placement corner-touches an earlier own piece, so each colour forms one
+    // diagonal chain rooted at a start corner. A component outside that chain usually means a
+    // glare-split piece. Colours without any anchored component are skipped (nothing to chain to).
+    const int n = (int)components.size();
+    int comp_of[NUM_CELLS];
+    for (int i = 0; i < NUM_CELLS; ++i) comp_of[i] = -1;
+    for (int i = 0; i < n; ++i)
+        for (auto [r, c] : components[i].cells) comp_of[r * N + c] = i;
+    std::vector<uint8_t> reached(n, 0);
+    std::vector<int> queue;
+    for (int i = 0; i < n; ++i) {
+        for (auto [r, c] : components[i].cells) {
+            bool corner = false;
+            for (int k = 0; k < 4; ++k) corner |= (r * N + c == START_CORNER[k]);
+            if (corner) { reached[i] = 1; queue.push_back(i); break; }
+        }
+    }
+    bool color_anchored[4] = {false, false, false, false};
+    for (int i : queue) color_anchored[components[i].player] = true;
+    const int ddr[4] = {-1, -1, 1, 1};
+    const int ddc[4] = {-1, 1, -1, 1};
+    for (size_t qi = 0; qi < queue.size(); ++qi) {
+        const auto& bc = components[queue[qi]];
+        for (auto [r, c] : bc.cells) {
+            for (int d = 0; d < 4; ++d) {
+                int nr = r + ddr[d], nc = c + ddc[d];
+                if (nr < 0 || nr >= N || nc < 0 || nc >= N) continue;
+                int j = comp_of[nr * N + nc];
+                if (j >= 0 && !reached[j] && components[j].player == bc.player) {
+                    reached[j] = 1;
+                    queue.push_back(j);
+                }
+            }
+        }
+    }
+    for (int i = 0; i < n; ++i) {
+        const auto& bc = components[i];
+        if (reached[i] || !color_anchored[bc.player]) continue;
+        res.orphan_comps++;
+        res.orphan_cells += (int)bc.cells.size();
+        for (auto [r, c] : bc.cells) {
+            uint8_t& f = res.anom_cell_flag[r * N + c];
+            if (f == 0) f = 2;
+        }
+    }
     return res;
 }
 
-// Greedy single-cell probabilistic rule-constrained board repair (up to 4 fixes):
-// Fixes glared centers (e.g. X5 split into four I1s), stray bleed pixels, or clipped corners
+// Rule-violation energy of a grid (lower is better). Anomalies dominate; orphans are a softer prior.
+static inline double grid_error_energy(const GridErrorSummary& e) {
+    return 1000.0 * e.num_anomalies + 60.0 * e.anom_cells + 250.0 * e.orphan_comps + 15.0 * e.orphan_cells;
+}
+
+// Bounded beam search for a joint multi-cell probabilistic repair (up to REPAIR_MAX_DEPTH flips):
+// fixes glared centres (X5 split into four I1s), multi-cell washouts that leave individually
+// "valid" fragments (I5 -> I1 + I2), stray bleed pixels and clipped corners. Each flip pays
+// 80 * ln((p_old+1)/(p_new+1)); a repair is only accepted if its total energy beats the scan.
 std::vector<CellRepair> repair_grid_with_rules(uint8_t work_grid[NUM_CELLS],
                                                const uint8_t probs[NUM_CELLS * 5],
                                                int active_player,
@@ -213,65 +268,108 @@ std::vector<CellRepair> repair_grid_with_rules(uint8_t work_grid[NUM_CELLS],
     }
     if (!has_probs) return repairs;
 
+    constexpr int REPAIR_BEAM_WIDTH = 6;
+    constexpr int REPAIR_MAX_DEPTH = 5;
+    constexpr int REPAIR_MAX_CANDIDATES = 48;
+    constexpr double FLIP_COST = 80.0;
+
+    GridErrorSummary base_eval = evaluate_grid_errors(work_grid, active_player, override_rem_mask);
+    if (base_eval.num_anomalies == 0 && base_eval.orphan_comps == 0) return repairs;
+
+    struct BeamNode {
+        std::vector<std::pair<int, uint8_t>> flips;  // (sq, new class)
+        double energy;   // rule energy
+        double cost;     // accumulated flip cost
+        GridErrorSummary eval;
+    };
+    auto total = [](const BeamNode& b) { return b.energy + b.cost; };
+
     const int odr[4] = {-1, 1, 0, 0};
     const int odc[4] = {0, 0, -1, 1};
+    uint8_t scratch[NUM_CELLS];
 
-    for (int step = 0; step < 4; ++step) {
-        GridErrorSummary base = evaluate_grid_errors(work_grid, active_player, override_rem_mask);
-        if (base.num_anomalies == 0) break;
+    BeamNode root{{}, grid_error_energy(base_eval), 0.0, base_eval};
+    BeamNode best = root;
+    std::vector<BeamNode> beam = {root};
 
-        uint8_t cand_mask[NUM_CELLS] = {};
-        for (int sq = 0; sq < NUM_CELLS; ++sq) {
-            if (!base.anom_cell_flag[sq]) continue;
-            cand_mask[sq] = 1;
-            int r = sq / N, c = sq % N;
-            for (int d = 0; d < 4; ++d) {
-                int nr = r + odr[d], nc = c + odc[d];
-                if (nr >= 0 && nr < N && nc >= 0 && nc < N) {
-                    cand_mask[nr * N + nc] = 1;
+    for (int depth = 0; depth < REPAIR_MAX_DEPTH && !beam.empty(); ++depth) {
+        std::vector<BeamNode> next;
+        for (const auto& node : beam) {
+            if (node.eval.num_anomalies == 0 && node.eval.orphan_comps == 0) continue;
+            std::memcpy(scratch, work_grid, NUM_CELLS);
+            uint8_t touched[NUM_CELLS] = {};
+            for (auto [sq, cls] : node.flips) { scratch[sq] = cls; touched[sq] = 1; }
+
+            // Candidates: flagged cells and their orthogonal neighbours, closest to evidence first
+            std::vector<std::pair<int, int>> cands;  // (-best_alt_prob, sq)
+            uint8_t cand_mask[NUM_CELLS] = {};
+            for (int sq = 0; sq < NUM_CELLS; ++sq) {
+                if (!node.eval.anom_cell_flag[sq]) continue;
+                cand_mask[sq] = 1;
+                int r = sq / N, c = sq % N;
+                for (int d = 0; d < 4; ++d) {
+                    int nr = r + odr[d], nc = c + odc[d];
+                    if (nr >= 0 && nr < N && nc >= 0 && nc < N) cand_mask[nr * N + nc] = 1;
+                }
+            }
+            for (int sq = 0; sq < NUM_CELLS; ++sq) {
+                if (!cand_mask[sq] || touched[sq]) continue;
+                const uint8_t* pvec = probs + sq * 5;
+                uint8_t old_cls = scratch[sq];
+                if (old_cls <= 4 && pvec[old_cls] >= 245) continue;
+                int best_alt = 0;
+                for (int c = 0; c < 5; ++c) if (c != old_cls && pvec[c] > best_alt) best_alt = pvec[c];
+                if (best_alt >= 12) cands.push_back({-best_alt, sq});
+            }
+            std::sort(cands.begin(), cands.end());
+            if ((int)cands.size() > REPAIR_MAX_CANDIDATES) cands.resize(REPAIR_MAX_CANDIDATES);
+
+            for (auto [neg_p, sq] : cands) {
+                const uint8_t* pvec = probs + sq * 5;
+                uint8_t old_cls = scratch[sq];
+                int p_old = old_cls <= 4 ? pvec[old_cls] : 0;
+                for (int c = 0; c < 5; ++c) {
+                    if (c == (int)old_cls || pvec[c] < 12) continue;
+                    if (pvec[c] * 4 < p_old) continue;  // need comparable evidence for the alternative
+                    scratch[sq] = (uint8_t)c;
+                    GridErrorSummary ev = evaluate_grid_errors(scratch, active_player, override_rem_mask);
+                    scratch[sq] = old_cls;
+                    // Never trade into more hard anomalies than the original scan had
+                    if (ev.num_anomalies > base_eval.num_anomalies) continue;
+                    BeamNode child{node.flips, grid_error_energy(ev),
+                                   node.cost + FLIP_COST * std::log((p_old + 1.0) / (pvec[c] + 1.0)), ev};
+                    child.flips.push_back({sq, (uint8_t)c});
+                    next.push_back(std::move(child));
                 }
             }
         }
-
-        int best_sq = -1;
-        int best_cls = -1;
-        int best_score = -1000000;
-
-        for (int sq = 0; sq < NUM_CELLS; ++sq) {
-            if (!cand_mask[sq]) continue;
-            const uint8_t* pvec = probs + sq * 5;
-            int psum = pvec[0] + pvec[1] + pvec[2] + pvec[3] + pvec[4];
-            if (psum == 0) continue;
-
-            uint8_t old_cls = work_grid[sq];
-            if (old_cls <= 4 && pvec[old_cls] >= 245) continue;
-
-            for (int c = 0; c < 5; ++c) {
-                if (c == (int)old_cls) continue;
-                if (pvec[c] < 12) continue;
-
-                work_grid[sq] = (uint8_t)c;
-                GridErrorSummary ev = evaluate_grid_errors(work_grid, active_player, override_rem_mask);
-                work_grid[sq] = old_cls;
-
-                int d_anom = base.num_anomalies - ev.num_anomalies;
-                int d_cells = base.anom_cells - ev.anom_cells;
-                if (d_anom < 0) continue;
-                if (d_anom == 0 && d_cells <= 0) continue;
-
-                int score = d_anom * 1000 + d_cells * 60 + (int)pvec[c] * 2 - (old_cls <= 4 ? (int)pvec[old_cls] : 0);
-                if (score > best_score) {
-                    best_score = score;
-                    best_sq = sq;
-                    best_cls = c;
-                }
-            }
+        if (next.empty()) break;
+        std::sort(next.begin(), next.end(), [&](const BeamNode& a, const BeamNode& b) {
+            double ta = total(a), tb = total(b);
+            if (ta != tb) return ta < tb;
+            return a.flips < b.flips;  // deterministic tie-break
+        });
+        // Deduplicate identical flip sets (same cells reached in different orders)
+        std::vector<BeamNode> pruned;
+        std::vector<std::vector<std::pair<int, uint8_t>>> seen;
+        for (auto& b : next) {
+            auto key = b.flips;
+            std::sort(key.begin(), key.end());
+            if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
+            seen.push_back(key);
+            if (total(b) < total(best) - 1e-9) best = b;
+            pruned.push_back(std::move(b));
+            if ((int)pruned.size() >= REPAIR_BEAM_WIDTH) break;
         }
+        beam = std::move(pruned);
+    }
 
-        if (best_sq < 0) break;
-        int old_cls = (int)work_grid[best_sq];
-        work_grid[best_sq] = (uint8_t)best_cls;
-        repairs.push_back({best_sq / N, best_sq % N, old_cls, best_cls});
+    // Apply the best joint repair in a stable (row-major) order
+    auto flips = best.flips;
+    std::sort(flips.begin(), flips.end());
+    for (auto [sq, cls] : flips) {
+        repairs.push_back({sq / N, sq % N, (int)work_grid[sq], (int)cls});
+        work_grid[sq] = cls;
     }
     return repairs;
 }

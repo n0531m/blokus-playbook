@@ -113,6 +113,36 @@ int main() {
     expect_contains(repair_json, "\"anomalies\":[]", "post-repair zero anomalies");
     std::cout << "[TEST] Probabilistic rule-constrained glare repair check passed.\n";
 
+    // 5b. Multi-cell washout: Blue I5 along row 0 with (0,1),(0,2) glared to Empty leaves an
+    // individually valid I1 + I2. Greedy single flips can't see this; beam search restores I5.
+    std::memset(grid, 0, 400);
+    for (int c = 0; c < 5; ++c) grid[c] = 1;
+    grid[1] = 0;
+    grid[2] = 0;
+    set_probs_hard(probs, grid);
+    for (int c : {1, 2}) { probs[c * 5 + 0] = 140; probs[c * 5 + 1] = 115; }
+    analyze_board(0, 0, -1, -1, 0);
+    std::string washout_json(get_result_ptr());
+    expect_contains(washout_json,
+                    "\"repairs\":[{\"r\":0,\"c\":1,\"from\":0,\"to\":1},{\"r\":0,\"c\":2,\"from\":0,\"to\":1}]",
+                    "I5 2-cell washout joint repair");
+    expect_contains(washout_json, "\"anomalies\":[]", "I5 washout zero anomalies");
+
+    // 5c. Same layout but with weak Blue evidence (Empty 240 / Blue 20): the fragments must be kept
+    for (int c : {1, 2}) { probs[c * 5 + 0] = 240; probs[c * 5 + 1] = 20; }
+    analyze_board(0, 0, -1, -1, 0);
+    expect_contains(std::string(get_result_ptr()), "\"repairs\":[]", "weak evidence -> no repair");
+
+    // 5d. A legitimately disconnected position with no ambiguous cells must never be "repaired"
+    std::memset(grid, 0, 400);
+    grid[0] = 1;
+    grid[5 * 20 + 5] = 1;
+    grid[5 * 20 + 6] = 1;
+    set_probs_hard(probs, grid);
+    analyze_board(0, 0, -1, -1, 0);
+    expect_contains(std::string(get_result_ptr()), "\"repairs\":[]", "confident scan untouched");
+    std::cout << "[TEST] Beam-search multi-cell repair (washout, weak evidence, confident scan) passed.\n";
+
     // 6. Hard-locked unrecognized 6-cell blob anomaly detection
     std::memset(grid, 0, 400);
     std::memset(probs, 0, 400 * 5);

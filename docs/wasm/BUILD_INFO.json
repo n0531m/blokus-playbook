@@ -1,7 +1,7 @@
 {
   "emscripten": "3.1.74",
   "sources": {
-    "src/wasm_coach.cpp": "b7117a677e2f63dcda2af5bab1658d6739b5682345938b12798229eebb19cb06",
+    "src/wasm_coach.cpp": "a3e696929b7e09eb280cf5561a824c82f97e5f8f658ff3ecb92b0429ac252abf",
     "src/rl_agent.hpp": "c74cdc43bc3a80cffd79462197f2807411dcb0c08bfe692312594cca7fdbce1c",
     "src/blokus_engine.hpp": "efb124139a5eb64f9911179cd511ecf3b3260f2a607d22670c59daece3ea0d1f",
     "src/embedded_weights.hpp": "d197e8a41bd8b28e9f06736a14d7c0c91412d8e45ce48472450d5dffbcc9991e",
@@ -9,6 +9,6 @@
   },
   "artifacts": {
     "docs/wasm/blokus_coach.mjs": "75fb09b6e4977c4d38fda74c742b253809ea722a72d9347139db1e1be8627a81",
-    "docs/wasm/blokus_coach.wasm": "38e328fa57a31bad594bc35bdf56311d3cba11271b3835a4e397902631f79c42"
+    "docs/wasm/blokus_coach.wasm": "f8bfbb7159e4fc86e8c7073f7d06ab615ac195a1eb78eb66b8e5725646164a96"
   }
 }
