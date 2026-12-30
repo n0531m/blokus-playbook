@@ -30,7 +30,14 @@ python3 scripts/embed_weights.py && git diff --exit-code src/embedded_weights.hp
 
 # Rebuild browser WebAssembly coach (docs/wasm/blokus_coach.{mjs,wasm})
 make wasm
+
+# Real-photo vision benchmark (corner error, per-cell accuracy raw / after repair / end-to-end)
+make bench-vision
 ```
+
+### Contributing real board photos (vision benchmark)
+
+The synthetic vision tests can't capture real lighting, glare or camera optics, so labelled real photos are the most valuable vision contribution. In the app, go to **Settings → Vision Benchmark → Save Test Fixture**. First correct the grid in Edit mode, then drop the exported `.png` + `.json` into `tests/fixtures/photos/`. See [tests/fixtures/photos/README.md](tests/fixtures/photos/README.md) for the format and optional `expect` regression thresholds. If a vision change lowers fixture accuracy, call it out in the PR.
 
 ## 4. Architecture & Project Conventions
 

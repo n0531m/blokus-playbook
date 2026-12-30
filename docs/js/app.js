@@ -1181,6 +1181,52 @@ document.getElementById('btn-clear-board').addEventListener('click', () => {
   showToast(t().toastCleared, false, 2000);
 });
 
+// Export the current frame + board corners + (user-corrected) grid as a vision benchmark fixture
+const FIXTURE_CHARS = '.BYRG';
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+document.getElementById('btn-export-fixture').addEventListener('click', () => {
+  const sampled = state.sourceMode !== 'demo' && state.quad ? drawMediaToSampleCanvas(1280) : null;
+  if (!sampled) {
+    showToast(t().toastFixtureNoMedia, true, 3200);
+    return;
+  }
+  const { sw, sh, cover } = sampled;
+  const corners = state.quad.map((pt) => ({
+    x: Math.round((((pt.x - cover.ox) / cover.drawW) * sw) * 10) / 10,
+    y: Math.round((((pt.y - cover.oy) / cover.drawH) * sh) * 10) / 10,
+  }));
+  const rows = [];
+  for (let r = 0; r < 20; r++) {
+    let line = '';
+    for (let c = 0; c < 20; c++) line += FIXTURE_CHARS[state.grid[r * 20 + c]] ?? '.';
+    rows.push(line);
+  }
+  const name = `blokus-fixture-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}`;
+  const meta = {
+    image: `${name}.png`,
+    corners,
+    grid: rows,
+    satThreshold: state.satThreshold,
+    source: state.sourceMode,
+    note: '',
+  };
+  sampleCanvas.toBlob((blob) => {
+    if (!blob) return;
+    downloadBlob(blob, `${name}.png`);
+    downloadBlob(new Blob([`${JSON.stringify(meta, null, 2)}\n`], { type: 'application/json' }), `${name}.json`);
+    showToast(t().toastFixtureSaved(name), false, 4200);
+  }, 'image/png');
+});
+
 window.addEventListener('resize', resizeCanvas);
 
 function init() {

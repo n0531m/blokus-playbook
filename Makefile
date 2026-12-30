@@ -2,7 +2,7 @@ CXX      := g++
 CXXFLAGS := -O3 -std=c++20 -pthread -Wall -Wextra
 BUILD    := build
 
-.PHONY: all build test test-wasm check-wasm sim telemetry train-rl eval-rl wasm clean
+.PHONY: all build test test-wasm check-wasm bench-vision sim telemetry train-rl eval-rl wasm clean
 
 # Pinned Emscripten version used for the committed docs/wasm artifact (CI uses the same)
 EMSDK_VERSION := 3.1.74
@@ -43,6 +43,7 @@ test: $(BUILD)/blokus_sim $(BUILD)/test_wasm_coach
 	node tests/test_vision.mjs
 	node tests/test_wasm_smoke.mjs
 	node tests/test_game_tracker.mjs
+	node tests/bench_vision.mjs --self-test
 	python3 scripts/wasm_build_info.py --check
 
 # Smoke-test only the shipped WASM artifact
@@ -51,6 +52,11 @@ test-wasm:
 
 check-wasm:
 	python3 scripts/wasm_build_info.py --check
+
+# Real-photo vision benchmark (tests/fixtures/photos/*.png + .json); synthetic self-test first
+bench-vision:
+	node tests/bench_vision.mjs --self-test
+	node tests/bench_vision.mjs -v
 
 sim: $(BUILD)/blokus_sim
 	./$(BUILD)/blokus_sim

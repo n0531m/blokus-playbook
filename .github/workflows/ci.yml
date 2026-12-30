@@ -33,6 +33,17 @@ jobs:
       - name: Run automated regression suite (native, vision, i18n, shipped-WASM smoke, BUILD_INFO)
         run: make test
 
+      - name: Real-photo vision benchmark (skips when no fixtures are committed)
+        run: node tests/bench_vision.mjs -v --json vision-bench.json
+
+      - name: Upload vision benchmark report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vision-bench
+          path: vision-bench.json
+          if-no-files-found: ignore
+
   wasm-reproducible:
     runs-on: ubuntu-latest
     steps:
