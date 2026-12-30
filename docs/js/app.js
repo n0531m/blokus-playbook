@@ -7,6 +7,13 @@ import {
   TemporalGridStabilizer,
   renderSyntheticTabletop,
 } from './vision.js';
+import {
+  DICT,
+  detectInitialLang,
+  saveLang,
+  translateReason,
+  translateAnomaly,
+} from './i18n.js';
 
 // Conditionally polyfill Invoker Commands (commandfor/command) only when missing
 if (!('commandForElement' in HTMLButtonElement.prototype)) {
@@ -14,10 +21,10 @@ if (!('commandForElement' in HTMLButtonElement.prototype)) {
 }
 
 const COLORS = [
-  { id: 0, name: 'Blue',   hex: '#2563eb', light: '#93c5fd', fill: 'rgba(37, 99, 235, 0.52)' },
-  { id: 1, name: 'Yellow', hex: '#eab308', light: '#fef08a', fill: 'rgba(234, 179, 8, 0.56)' },
-  { id: 2, name: 'Red',    hex: '#dc2626', light: '#fca5a5', fill: 'rgba(220, 38, 38, 0.52)' },
-  { id: 3, name: 'Green',  hex: '#16a34a', light: '#86efac', fill: 'rgba(22, 163, 74, 0.52)' },
+  { id: 0, hex: '#2563eb', light: '#93c5fd', fill: 'rgba(37, 99, 235, 0.52)' },
+  { id: 1, hex: '#eab308', light: '#fef08a', fill: 'rgba(234, 179, 8, 0.56)' },
+  { id: 2, hex: '#dc2626', light: '#fca5a5', fill: 'rgba(220, 38, 38, 0.52)' },
+  { id: 3, hex: '#16a34a', light: '#86efac', fill: 'rgba(22, 163, 74, 0.52)' },
 ];
 
 // DOM elements
@@ -35,6 +42,9 @@ const moveEngineTagEl = document.getElementById('move-engine-tag');
 const moveReasonsEl = document.getElementById('move-reasons');
 const moveStatsEl = document.getElementById('move-stats');
 
+const colorPickerEl = document.getElementById('color-picker');
+const btnLang = document.getElementById('btn-lang');
+const btnSettings = document.getElementById('btn-settings');
 const btnCamera = document.getElementById('btn-camera');
 const btnCameraLabel = document.getElementById('btn-camera-label');
 const btnScan = document.getElementById('btn-scan');
@@ -65,6 +75,10 @@ let gridPtr = 0;
 let pieceCatalog = [];
 
 const state = {
+  lang: detectInitialLang(),
+  statusKey: 'statusLoading',
+  statusVariant: '',
+
   sourceMode: 'demo',     // 'demo' | 'camera' | 'photo'
   cameraStream: null,
   isFrozen: false,
@@ -96,6 +110,14 @@ const state = {
   toastTimer: null,
 };
 
+function t() {
+  return DICT[state.lang] || DICT.en;
+}
+
+function colorName(id) {
+  return t().colors[id] || DICT.en.colors[id];
+}
+
 function showToast(msg, isWarn = false, ms = 3200) {
   stageToast.textContent = msg;
   stageToast.classList.toggle('is-warn', isWarn);
@@ -106,10 +128,74 @@ function showToast(msg, isWarn = false, ms = 3200) {
   }
 }
 
-function setStatus(label, variant = '') {
-  statusBadge.textContent = label;
+function setStatus(statusKey, variant = '') {
+  state.statusKey = statusKey;
+  state.statusVariant = variant;
+  statusBadge.textContent = t()[statusKey] || statusKey;
   statusBadge.classList.remove('is-live', 'is-frozen');
   if (variant) statusBadge.classList.add(variant);
+}
+
+function syncDynamicLabels() {
+  const tr = t();
+  // Status badge
+  statusBadge.textContent = tr[state.statusKey] || state.statusKey;
+
+  // Dock button labels depend on current camera/freeze mode
+  if (state.sourceMode === 'camera') {
+    btnCameraLabel.textContent = tr.dockDemo;
+    btnScanLabel.textContent = state.isFrozen ? tr.dockResumeLive : tr.dockFreezeDeep;
+  } else if (state.sourceMode === 'photo') {
+    btnCameraLabel.textContent = tr.dockCamera;
+    btnScanLabel.textContent = tr.dockRescan;
+  } else {
+    btnCameraLabel.textContent = tr.dockCamera;
+    btnScanLabel.textContent = tr.dockSuggest;
+  }
+}
+
+function applyLanguage(lang, persist = true) {
+  state.lang = (lang === 'ja') ? 'ja' : 'en';
+  if (persist) saveLang(state.lang);
+
+  const tr = t();
+  document.documentElement.lang = state.lang;
+  document.title = tr.pageTitle;
+
+  // Top bar language toggle & settings aria
+  btnLang.textContent = tr.langToggleLabel;
+  btnLang.setAttribute('aria-label', tr.langToggleAria);
+  btnSettings.setAttribute('aria-label', tr.settingsAria);
+  colorPickerEl.setAttribute('aria-label', tr.colorPickerAria);
+
+  // Color chip names & aria-labels
+  document.querySelectorAll('.color-chip').forEach((btn) => {
+    const id = Number(btn.dataset.color);
+    const cname = tr.colors[id];
+    btn.setAttribute('aria-label', tr.playAs(cname));
+    const lbl = btn.querySelector('[data-color-label]');
+    if (lbl) lbl.textContent = cname;
+  });
+
+  // All declarative data-i18n elements
+  document.querySelectorAll('[data-i18n]').forEach((el) => {
+    const key = el.dataset.i18n;
+    if (typeof tr[key] === 'string') {
+      el.textContent = tr[key];
+    }
+  });
+
+  // Settings segmented language buttons
+  document.querySelectorAll('.lang-opt').forEach((btn) => {
+    const sel = btn.dataset.setLang === state.lang;
+    btn.classList.toggle('is-selected', sel);
+    btn.setAttribute('aria-checked', sel ? 'true' : 'false');
+  });
+
+  syncDynamicLabels();
+  updatePiecesBadge();
+  if (state.analysis) updateSuggestionUI();
+  if (piecesDialog.open) renderPiecesModal();
 }
 
 // Compute default centered square quad inside current stage size
@@ -148,7 +234,6 @@ function resizeCanvas() {
   }
 }
 
-// Map stage canvas coordinates to source media cover-fit rect
 function getCoverRect(srcW, srcH, dstW, dstH) {
   const srcRatio = srcW / srcH;
   const dstRatio = dstW / dstH;
@@ -190,12 +275,16 @@ function runWasmAnalysis(useDeepSearch = true) {
 
   if (data.anomalies && data.anomalies.length > 0 && !state.editMode) {
     const first = data.anomalies[0];
-    showToast(`Scan notice: ${first.reason}. Tap Edit to fix.`, true, 3800);
+    const msg = translateAnomaly(first.reason, state.lang);
+    showToast(t().toastAnomaly(msg), true, 3800);
   }
 }
 
 function updatePiecesBadge() {
-  if (!state.analysis) return;
+  if (!state.analysis) {
+    btnPiecesLabel.textContent = t().dockPieces;
+    return;
+  }
   const mask = state.analysis.remMasks[state.activePlayer];
   let cnt = 0;
   for (let i = 0; i < 21; i++) if (mask & (1 << i)) cnt++;
@@ -231,17 +320,23 @@ function drawPieceMini(targetCtx, w, h, cells, colorHex) {
 }
 
 function updateSuggestionUI() {
+  const tr = t();
   const data = state.analysis;
   const color = COLORS[state.activePlayer];
+  const cname = colorName(state.activePlayer);
+
   if (!data || !data.moves || data.moves.length === 0) {
     suggestionCard.hidden = false;
-    moveTitleEl.textContent = `No legal moves for ${color.name}`;
+    moveTitleEl.textContent = tr.noLegalTitle(cname);
     moveEngineTagEl.textContent = 'WASM';
-    moveReasonsEl.textContent = 'Adjust the corner handles, color sensitivity, or tap Edit to fix misread cells.';
-    moveStatsEl.textContent = '0 legal';
+    moveReasonsEl.textContent = tr.noLegalHint;
+    moveStatsEl.textContent = tr.noLegalStats;
     btnApplyMove.hidden = true;
     previewCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
-    document.querySelectorAll('.rank-tab').forEach((btn) => { btn.disabled = true; });
+    document.querySelectorAll('.rank-tab').forEach((btn, i) => {
+      btn.disabled = true;
+      btn.textContent = tr.rankTab(i + 1, '');
+    });
     return;
   }
 
@@ -250,12 +345,14 @@ function updateSuggestionUI() {
   const idx = Math.min(state.selectedRank, data.moves.length - 1);
   const mv = data.moves[idx];
 
-  moveTitleEl.textContent = `${mv.pieceName} · ${mv.size} sq`;
+  moveTitleEl.textContent = tr.moveTitle(mv.pieceName, mv.size);
   moveEngineTagEl.textContent = data.mctsSims > 0
-    ? `RL-MCTS ${data.mctsSims} (${data.elapsedMs}ms)`
-    : `RL-MLP (${data.elapsedMs}ms)`;
-  moveReasonsEl.textContent = mv.reasons.join(' · ');
-  moveStatsEl.textContent = `${data.legalCount} legal · ${data.remSquares[state.activePlayer]} sq left`;
+    ? tr.engineMcts(data.mctsSims, data.elapsedMs)
+    : tr.engineMlp(data.elapsedMs);
+
+  const translatedReasons = mv.reasons.map((r) => translateReason(r, state.lang));
+  moveReasonsEl.textContent = translatedReasons.join(' · ');
+  moveStatsEl.textContent = tr.moveStats(data.legalCount, data.remSquares[state.activePlayer]);
 
   drawPieceMini(previewCtx, previewCanvas.width, previewCanvas.height, mv.cells, color.hex);
 
@@ -264,11 +361,7 @@ function updateSuggestionUI() {
     btn.disabled = !avail;
     btn.classList.toggle('is-active', i === idx);
     btn.setAttribute('aria-selected', i === idx ? 'true' : 'false');
-    if (avail) {
-      btn.textContent = `#${i + 1} ${data.moves[i].pieceName}`;
-    } else {
-      btn.textContent = `#${i + 1}`;
-    }
+    btn.textContent = tr.rankTab(i + 1, avail ? data.moves[i].pieceName : '');
   });
 }
 
@@ -299,7 +392,6 @@ function scanActiveMediaFrame(stabilize = false) {
   const stageH = canvas.clientHeight;
   const cover = getCoverRect(srcW, srcH, stageW, stageH);
 
-  // Downsample source for fast mobile sampling (~640px max side)
   const scale = Math.min(1, 640 / Math.max(srcW, srcH));
   const sw = Math.max(1, Math.round(srcW * scale));
   const sh = Math.max(1, Math.round(srcH * scale));
@@ -309,7 +401,6 @@ function scanActiveMediaFrame(stabilize = false) {
   }
   sampleCtx.drawImage(srcEl, 0, 0, sw, sh);
 
-  // Convert stage quad coordinates -> sampled image pixel coordinates
   const imgQuad = state.quad.map((pt) => ({
     x: ((pt.x - cover.ox) / cover.drawW) * sw,
     y: ((pt.y - cover.oy) / cover.drawH) * sh,
@@ -324,11 +415,10 @@ function scanActiveMediaFrame(stabilize = false) {
   return true;
 }
 
-// Start rear mobile camera
 async function startCamera() {
   stopCamera();
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    showToast('Camera unavailable in this browser. Try Upload Photo or Demo Board.', true, 4500);
+    showToast(t().toastCameraUnavailable, true, 4500);
     return;
   }
   try {
@@ -347,12 +437,11 @@ async function startCamera() {
     state.isFrozen = false;
     state.frozenCanvas = null;
     state.stabilizer.reset();
-    btnCameraLabel.textContent = 'Demo';
-    btnScanLabel.textContent = 'Freeze & Deep';
-    setStatus('Live AR', 'is-live');
-    showToast('Drag the 4 corners onto the physical Blokus board.', false, 4000);
-  } catch (err) {
-    showToast('Camera permission denied or unavailable. Using Demo Board.', true, 4500);
+    setStatus('statusLive', 'is-live');
+    syncDynamicLabels();
+    showToast(t().toastCameraHint, false, 4000);
+  } catch {
+    showToast(t().toastCameraDenied, true, 4500);
   }
 }
 
@@ -372,19 +461,19 @@ function freezeCameraFrame() {
   fc.getContext('2d').drawImage(video, 0, 0);
   state.frozenCanvas = fc;
   state.isFrozen = true;
-  btnScanLabel.textContent = 'Resume Live';
-  setStatus('Frozen', 'is-frozen');
+  setStatus('statusFrozen', 'is-frozen');
+  syncDynamicLabels();
   scanActiveMediaFrame(false);
   runWasmAnalysis(true);
-  showToast('Frame locked with deep RL-MCTS suggestion. Tap Edit to tweak any cell.', false, 3500);
+  showToast(t().toastFrozen, false, 3500);
 }
 
 function resumeLiveCamera() {
   state.isFrozen = false;
   state.frozenCanvas = null;
   state.stabilizer.reset();
-  btnScanLabel.textContent = 'Freeze & Deep';
-  setStatus('Live AR', 'is-live');
+  setStatus('statusLive', 'is-live');
+  syncDynamicLabels();
 }
 
 function switchToDemoMode() {
@@ -393,9 +482,8 @@ function switchToDemoMode() {
   state.isFrozen = false;
   state.frozenCanvas = null;
   state.overrideMask = [-1, -1, -1, -1];
-  btnCameraLabel.textContent = 'Camera';
-  btnScanLabel.textContent = 'Suggest Move';
-  setStatus('Demo Mode');
+  setStatus('statusDemo');
+  syncDynamicLabels();
 
   if (wasm) {
     wasm._load_demo_board();
@@ -404,7 +492,7 @@ function switchToDemoMode() {
   }
 }
 
-// Render the full AR frame (media + homography grid + detected cells + projected move + corner handles)
+// Render the full AR frame
 function renderLoop(ts) {
   requestAnimationFrame(renderLoop);
   if (document.hidden) return;
@@ -413,7 +501,6 @@ function renderLoop(ts) {
   const h = canvas.clientHeight;
   if (w === 0 || h === 0 || !state.quad) return;
 
-  // 1. Draw background source (Live Video / Frozen Photo / Uploaded Photo / Synthetic Demo Board)
   ctx.clearRect(0, 0, w, h);
 
   if (state.sourceMode === 'camera') {
@@ -424,12 +511,11 @@ function renderLoop(ts) {
       const cover = getCoverRect(sw, sh, w, h);
       ctx.drawImage(srcEl, cover.ox, cover.oy, cover.drawW, cover.drawH);
     }
-    // Periodic live scanning (~4 fps) while unfrozen and not dragging/editing
     if (!state.isFrozen && !state.editMode && state.draggingCorner === -1 && state.liveScanEnabled) {
       if (ts - state.lastScanTime > 260) {
         state.lastScanTime = ts;
         if (scanActiveMediaFrame(true)) {
-          runWasmAnalysis(false); // Instant RL-MLP during live camera movement
+          runWasmAnalysis(false);
         }
       }
     }
@@ -441,11 +527,10 @@ function renderLoop(ts) {
     renderSyntheticTabletop(ctx, w, h, state.grid, state.quad);
   }
 
-  // 2. Projective 3x3 Homography AR Overlay
   const H = computeHomography(state.quad);
   if (!H) return;
 
-  // Dim outside the board quad slightly for optical clarity
+  // Dim outside the board quad slightly
   ctx.save();
   ctx.fillStyle = 'rgba(8, 10, 14, 0.36)';
   ctx.beginPath();
@@ -458,7 +543,7 @@ function renderLoop(ts) {
   ctx.fill('evenodd');
   ctx.restore();
 
-  // Outer AR quad frame
+  // Outer AR quad frame + 20x20 grid
   ctx.save();
   ctx.strokeStyle = state.editMode ? '#fde047' : 'rgba(255, 255, 255, 0.72)';
   ctx.lineWidth = state.editMode ? 2.2 : 1.5;
@@ -468,22 +553,21 @@ function renderLoop(ts) {
   ctx.closePath();
   ctx.stroke();
 
-  // Subtle projected 20x20 grid lines (major lines every 5 squares slightly brighter)
   for (let i = 1; i < 20; i++) {
-    const t = i / 20;
+    const p = i / 20;
     const major = (i % 5 === 0);
     ctx.strokeStyle = major ? 'rgba(255,255,255,0.28)' : 'rgba(255,255,255,0.12)';
     ctx.lineWidth = major ? 1 : 0.6;
 
-    const a = projectPoint(H, t, 0), b = projectPoint(H, t, 1);
+    const a = projectPoint(H, p, 0), b = projectPoint(H, p, 1);
     ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
 
-    const c = projectPoint(H, 0, t), d = projectPoint(H, 1, t);
+    const c = projectPoint(H, 0, p), d = projectPoint(H, 1, p);
     ctx.beginPath(); ctx.moveTo(c.x, c.y); ctx.lineTo(d.x, d.y); ctx.stroke();
   }
   ctx.restore();
 
-  // Detected cell indicator dots (in camera/photo/edit mode so user verifies computer vision read)
+  // Detected cell dots
   if (state.showCellDots && (state.sourceMode !== 'demo' || state.editMode)) {
     for (let r = 0; r < 20; r++) {
       for (let c = 0; c < 20; c++) {
@@ -501,7 +585,7 @@ function renderLoop(ts) {
     }
   }
 
-  // Highlight any shape anomalies flagged by WASM connected-component detector
+  // Shape anomalies flagged by WASM
   if (state.analysis && state.analysis.anomalies && state.analysis.anomalies.length > 0) {
     ctx.save();
     ctx.strokeStyle = '#facc15';
@@ -522,7 +606,7 @@ function renderLoop(ts) {
     ctx.restore();
   }
 
-  // 3. Project the Recommended Move directly onto the Board in AR!
+  // Projected recommended move
   if (state.analysis && state.analysis.moves && state.analysis.moves.length > 0) {
     const mv = state.analysis.moves[Math.min(state.selectedRank, state.analysis.moves.length - 1)];
     const col = COLORS[state.activePlayer];
@@ -549,7 +633,6 @@ function renderLoop(ts) {
       ctx.stroke();
     }
 
-    // Floating AR callout pill right over the projected piece
     const cx = sumX / mv.cells.length;
     const cy = sumY / mv.cells.length;
     const tag = `#${mv.rank} ${mv.pieceName}`;
@@ -574,9 +657,9 @@ function renderLoop(ts) {
     ctx.restore();
   }
 
-  // 4. Draw 4 Draggable Corner Alignment Handles
+  // Draggable Corner Handles
   if (!state.editMode) {
-    const labels = ['TL', 'TR', 'BR', 'BL'];
+    const labels = state.lang === 'ja' ? ['左上', '右上', '右下', '左下'] : ['TL', 'TR', 'BR', 'BL'];
     for (let i = 0; i < 4; i++) {
       const pt = state.quad[i];
       const active = (state.draggingCorner === i);
@@ -590,7 +673,7 @@ function renderLoop(ts) {
       ctx.stroke();
 
       ctx.fillStyle = active ? '#0c0e11' : '#ffffff';
-      ctx.font = '600 9px "JetBrains Mono", monospace';
+      ctx.font = state.lang === 'ja' ? '700 8px sans-serif' : '600 9px "JetBrains Mono", monospace';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(labels[i], pt.x, pt.y + 0.5);
@@ -599,7 +682,6 @@ function renderLoop(ts) {
   }
 }
 
-// Pointer handlers for dragging the 4 AR corner handles OR tapping cells in Edit Mode
 function getPointerPos(e) {
   const rect = canvas.getBoundingClientRect();
   return { x: e.clientX - rect.left, y: e.clientY - rect.top };
@@ -617,14 +699,12 @@ canvas.addEventListener('pointerdown', (e) => {
     const r = Math.floor(uv.y * 20);
     if (r >= 0 && r < 20 && c >= 0 && c < 20) {
       const sq = r * 20 + c;
-      // Cycle Empty -> Selected Player -> Other Colors -> Empty
       state.grid[sq] = (state.grid[sq] + 1) % 5;
       runWasmAnalysis(true);
     }
     return;
   }
 
-  // Hit-test the 4 corner handles (generous 34px touch radius)
   let hit = -1;
   let bestDist = 36;
   for (let i = 0; i < 4; i++) {
@@ -666,7 +746,7 @@ function renderPiecesModal() {
     ? state.overrideMask[state.activePlayer]
     : state.analysis.remMasks[state.activePlayer];
 
-  piecesSubtitleEl.textContent = `${color.name} — tap any piece to toggle Remaining / Placed.`;
+  piecesSubtitleEl.textContent = t().piecesSub(colorName(state.activePlayer));
   piecesGridEl.innerHTML = '';
 
   for (const pc of pieceCatalog) {
@@ -699,7 +779,18 @@ function renderPiecesModal() {
   }
 }
 
-// Wire UI Controls
+// Language switchers (top bar + Settings modal)
+btnLang.addEventListener('click', () => {
+  applyLanguage(state.lang === 'en' ? 'ja' : 'en', true);
+});
+
+document.querySelectorAll('.lang-opt').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    applyLanguage(btn.dataset.setLang, true);
+  });
+});
+
+// Color picker
 document.querySelectorAll('.color-chip').forEach((btn) => {
   btn.addEventListener('click', () => {
     const colId = Number(btn.dataset.color);
@@ -743,9 +834,9 @@ btnEdit.addEventListener('click', () => {
   btnEdit.setAttribute('aria-pressed', state.editMode ? 'true' : 'false');
   if (state.editMode) {
     if (state.sourceMode === 'camera' && !state.isFrozen) freezeCameraFrame();
-    showToast('Edit Mode: tap any square on the board to cycle its color.', false, 3500);
+    showToast(t().toastEditOn, false, 3500);
   } else {
-    showToast('Exited Edit Mode.', false, 1800);
+    showToast(t().toastEditOff, false, 1800);
   }
 });
 
@@ -760,7 +851,7 @@ btnApplyMove.addEventListener('click', () => {
     state.overrideMask[state.activePlayer] &= ~(1 << mv.pieceId);
   }
   runWasmAnalysis(true);
-  showToast(`Applied ${mv.pieceName} for ${COLORS[state.activePlayer].name}.`, false, 2200);
+  showToast(t().toastApplied(mv.pieceName, colorName(state.activePlayer)), false, 2200);
 });
 
 document.getElementById('btn-pieces').addEventListener('click', () => {
@@ -800,11 +891,10 @@ photoInput.addEventListener('change', (e) => {
     state.photoImage = img;
     state.isFrozen = false;
     state.stabilizer.reset();
-    btnCameraLabel.textContent = 'Camera';
-    btnScanLabel.textContent = 'Re-Scan';
-    setStatus('Photo Mode', 'is-frozen');
+    setStatus('statusPhoto', 'is-frozen');
+    syncDynamicLabels();
     if (scanActiveMediaFrame(false)) runWasmAnalysis(true);
-    showToast('Align the 4 corners with the board in your photo.', false, 4000);
+    showToast(t().toastPhotoHint, false, 4000);
     URL.revokeObjectURL(url);
   };
   img.src = url;
@@ -845,13 +935,17 @@ document.getElementById('btn-clear-board').addEventListener('click', () => {
   state.overrideMask = [-1, -1, -1, -1];
   runWasmAnalysis(true);
   settingsDialog.close();
-  showToast('Board cleared.', false, 2000);
+  showToast(t().toastCleared, false, 2000);
 });
 
 window.addEventListener('resize', resizeCanvas);
 
 // Bootstrap WebAssembly RL+MCTS engine and start AR renderer
 async function init() {
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {});
+  }
+  applyLanguage(state.lang, false);
   resizeCanvas();
   requestAnimationFrame(renderLoop);
 
@@ -863,12 +957,11 @@ async function init() {
     wasm._get_piece_catalog();
     pieceCatalog = JSON.parse(wasm.UTF8ToString(wasm._get_result_ptr()));
 
-    // Start in interactive Demo Board so users immediately see AR projection + RL-MCTS
     switchToDemoMode();
-    showToast('Tap Camera to scan a real board, or pick your color above.', false, 4500);
+    showToast(t().toastInit, false, 4500);
   } catch (err) {
-    setStatus('WASM Error');
-    showToast(`Failed to load WebAssembly engine: ${err.message}`, true, 0);
+    setStatus('statusError');
+    showToast(t().toastWasmError(err.message), true, 0);
   }
 }
 
