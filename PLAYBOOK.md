@@ -1,5 +1,7 @@
 # The Blokus Strategy Playbook
 
+🌐 **Language:** **English** | [日本語](PLAYBOOK.ja.md)
+
 *A practical, evidence-backed guide to winning 4-player and 2-player Blokus—distilled from 12,500+ simulated games across 7 playing strategies and piece-by-piece telemetry.*
 
 > [!IMPORTANT]

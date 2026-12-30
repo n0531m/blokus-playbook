@@ -301,6 +301,12 @@ function applyLanguage(lang, persist = true) {
   dom.btnLang.setAttribute('aria-label', tr.langToggleAria);
   dom.btnSettings.setAttribute('aria-label', tr.settingsAria);
   dom.colorPickerEl.setAttribute('aria-label', tr.colorPickerAria);
+  const playbookLink = document.getElementById('link-playbook');
+  if (playbookLink) {
+    playbookLink.href = state.lang === 'ja'
+      ? 'https://github.com/n0531m/blokus-playbook/blob/main/PLAYBOOK.ja.md'
+      : 'https://github.com/n0531m/blokus-playbook/blob/main/PLAYBOOK.md';
+  }
 
   document.querySelectorAll('.color-chip').forEach((btn) => {
     const id = Number(btn.dataset.color);

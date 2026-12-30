@@ -9,7 +9,7 @@ A simulation-backed **Blokus Strategy Playbook**, a fast C++20 bitboard engine, 
   - Projective homography (`3×3` DLT), **CIE L\*a\*b\* 5-tap lighting calibration** (persisted in `localStorage`) + white-balanced HSV/Lab fallback, temporal frame stabilization, and a **5-color tap/drag paint brush** for instant cell correction.
   - Color selector (**Blue / Yellow / Red / Green**), **4-Player FFA & 2-Player Classic (2 colors)** mode, automatic rotated-board starting-corner canonicalization, and connected-component piece tracking.
   - **Compiled WebAssembly in a Web Worker (`docs/wasm/blokus_coach.wasm`, 244 KB + `docs/js/coach_worker.js`):** All Blokus rules, shape recognition, embedded `BLOKUS_RL_V2` `PolicyNet`/`ValueNet` weights, and Max$^n$ / 2P PUCT MCTS run off the main UI thread inside binary WASM for silky 60fps AR — zero model weights or AI logic exposed in HTML/JS.
-- **[PLAYBOOK.md](PLAYBOOK.md)** — Complete human-readable Blokus strategy guide backed by 12,500+ heuristic simulations and self-play RL feature discovery:
+- **[PLAYBOOK.md](PLAYBOOK.md)** / **[PLAYBOOK.ja.md (日本語)](PLAYBOOK.ja.md)** — Complete human-readable Blokus strategy guide (English & Japanese) backed by 12,500+ heuristic simulations and self-play RL feature discovery:
   - Five Golden Rules & turn-by-turn decision flowchart
   - Opening blueprints (`W5 → F5 → X5/N5`), mid-game frontier tactics, and endgame packing rules
   - Piece-by-piece danger rankings (why `O4` is stranded in 68–83% of games)
