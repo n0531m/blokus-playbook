@@ -2,11 +2,20 @@ CXX      := g++
 CXXFLAGS := -O3 -std=c++20 -pthread -Wall -Wextra
 BUILD    := build
 
-.PHONY: all build sim telemetry train-rl eval-rl clean
+.PHONY: all build sim telemetry train-rl eval-rl wasm clean
 
 all: build
 
 build: $(BUILD)/blokus_sim $(BUILD)/piece_telemetry $(BUILD)/train_rl
+
+wasm:
+	python3 scripts/embed_weights.py
+	@mkdir -p docs/wasm
+	em++ -O3 -std=c++20 src/wasm_coach.cpp -o docs/wasm/blokus_coach.mjs \
+		-sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createBlokusCoach \
+		-sENVIRONMENT=web -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=33554432 \
+		-sEXPORTED_FUNCTIONS='["_init_engine","_get_grid_ptr","_get_result_ptr","_load_demo_board","_get_piece_catalog","_analyze_board"]' \
+		-sEXPORTED_RUNTIME_METHODS='["UTF8ToString","HEAPU8"]'
 
 $(BUILD)/blokus_sim: src/blokus_sim.cpp
 	@mkdir -p $(BUILD)

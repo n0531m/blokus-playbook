@@ -1,0 +1,540 @@
+#include "blokus_engine.hpp"
+#include "rl_agent.hpp"
+#include "embedded_weights.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
+#define WASM_EXPORT extern "C" EMSCRIPTEN_KEEPALIVE
+#else
+#define WASM_EXPORT extern "C"
+#endif
+
+using namespace blokus;
+
+namespace {
+
+bool g_initialized = false;
+RLModel g_model;
+MoveGen* g_mg = nullptr;
+std::mt19937_64 g_rng(20261230ULL);
+
+// Shared 20x20 grid buffer (0=empty, 1=Blue, 2=Yellow, 3=Red, 4=Green)
+uint8_t g_grid[NUM_CELLS];
+
+// Shared UTF-8 JSON output buffer
+std::string g_result_json;
+
+// Canonical shape string -> piece_id map for connected-component piece detection
+std::map<std::string, int> g_shape_to_piece;
+
+std::string canonical_key(std::vector<std::pair<int, int>> cells) {
+    int min_r = 1e9, min_c = 1e9;
+    for (auto [r, c] : cells) {
+        min_r = std::min(min_r, r);
+        min_c = std::min(min_c, c);
+    }
+    for (auto& [r, c] : cells) {
+        r -= min_r;
+        c -= min_c;
+    }
+    std::sort(cells.begin(), cells.end());
+    std::string s;
+    for (size_t i = 0; i < cells.size(); ++i) {
+        if (i) s.push_back(';');
+        s += std::to_string(cells[i].first) + "," + std::to_string(cells[i].second);
+    }
+    return s;
+}
+
+void build_shape_lookup() {
+    g_shape_to_piece.clear();
+    for (int p = 0; p < NUM_PIECES; ++p) {
+        const auto& base = PIECE_DEFS[p].cells;
+        for (int flip = 0; flip < 2; ++flip) {
+            for (int rot = 0; rot < 4; ++rot) {
+                std::vector<std::pair<int, int>> sh;
+                for (auto [r, c] : base) {
+                    if (flip) c = -c;
+                    for (int k = 0; k < rot; ++k) {
+                        int nr = c, nc = -r;
+                        r = nr; c = nc;
+                    }
+                    sh.push_back({r, c});
+                }
+                g_shape_to_piece[canonical_key(sh)] = p;
+            }
+        }
+    }
+}
+
+struct Anomaly {
+    int color_id;
+    std::vector<std::pair<int, int>> cells;
+    std::string reason;
+};
+
+struct InferredBoard {
+    GameState state;
+    uint32_t used_mask[4] = {0, 0, 0, 0};
+    std::vector<Anomaly> anomalies;
+};
+
+InferredBoard parse_grid_to_state(const uint8_t grid[NUM_CELLS]) {
+    InferredBoard out;
+    out.state.reset(false);
+
+    // Populate occupancy & own bitboards directly from scanned cells
+    const int odr[4] = {-1, 1, 0, 0};
+    const int odc[4] = {0, 0, -1, 1};
+    const int ddr[4] = {-1, -1, 1, 1};
+    const int ddc[4] = {-1, 1, -1, 1};
+
+    for (int r = 0; r < N; ++r) {
+        for (int c = 0; c < N; ++c) {
+            int sq = r * N + c;
+            uint8_t v = grid[sq];
+            if (v < 1 || v > 4) continue;
+            int p = v - 1;
+            out.state.occupied.set(sq);
+            out.state.occupied_count++;
+            out.state.own_cells[p].set(sq);
+
+            for (int d = 0; d < 4; ++d) {
+                int nr = r + odr[d], nc = c + odc[d];
+                if (nr >= 0 && nr < N && nc >= 0 && nc < N) out.state.own_ortho[p].set(nr * N + nc);
+            }
+            for (int d = 0; d < 4; ++d) {
+                int nr = r + ddr[d], nc = c + ddc[d];
+                if (nr >= 0 && nr < N && nc >= 0 && nc < N) out.state.own_diag[p].set(nr * N + nc);
+            }
+        }
+    }
+    for (int p = 0; p < 4; ++p) {
+        out.state.own_ortho[p] = out.state.own_ortho[p].and_not(out.state.own_cells[p]);
+        out.state.own_diag[p] = out.state.own_diag[p].and_not(out.state.own_cells[p]).and_not(out.state.own_ortho[p]);
+    }
+
+    // 4-connected component flood fill to identify exact placed polyominoes per color
+    uint8_t visited[NUM_CELLS] = {};
+    for (int sq = 0; sq < NUM_CELLS; ++sq) {
+        uint8_t v = grid[sq];
+        if (v < 1 || v > 4 || visited[sq]) continue;
+        int p = v - 1;
+
+        std::vector<std::pair<int, int>> comp;
+        std::vector<int> stack = {sq};
+        visited[sq] = 1;
+        while (!stack.empty()) {
+            int cur = stack.back();
+            stack.pop_back();
+            int r = cur / N, c = cur % N;
+            comp.push_back({r, c});
+            for (int d = 0; d < 4; ++d) {
+                int nr = r + odr[d], nc = c + odc[d];
+                if (nr >= 0 && nr < N && nc >= 0 && nc < N) {
+                    int nsq = nr * N + nc;
+                    if (!visited[nsq] && grid[nsq] == v) {
+                        visited[nsq] = 1;
+                        stack.push_back(nsq);
+                    }
+                }
+            }
+        }
+
+        auto it = g_shape_to_piece.find(canonical_key(comp));
+        if (it != g_shape_to_piece.end()) {
+            int pc = it->second;
+            if (!(out.used_mask[p] & (1U << pc))) {
+                out.used_mask[p] |= (1U << pc);
+                out.state.turns_played[p]++;
+            } else {
+                out.anomalies.push_back({p, comp, "Duplicate " + PIECE_DEFS[pc].name + " detected"});
+            }
+        } else {
+            out.anomalies.push_back({p, comp, "Unrecognized " + std::to_string(comp.size()) + "-cell shape"});
+        }
+    }
+
+    uint32_t full_mask = (1U << NUM_PIECES) - 1U;
+    out.state.active_players = 4;
+    for (int p = 0; p < 4; ++p) {
+        out.state.remaining_mask[p] = full_mask & ~out.used_mask[p];
+        int sq_sum = 0;
+        for (int pc = 0; pc < NUM_PIECES; ++pc) {
+            if (out.state.remaining_mask[p] & (1U << pc)) {
+                sq_sum += (int)PIECE_DEFS[pc].cells.size();
+            }
+        }
+        out.state.remaining_squares[p] = sq_sum;
+        // If player has cells on board (even if shape had an anomaly), mark turns >= 1 so corner rule applies
+        if (out.state.own_cells[p].any() && out.state.turns_played[p] == 0) {
+            out.state.turns_played[p] = 1;
+        }
+        if (out.state.remaining_mask[p] == 0) {
+            out.state.passed[p] = true;
+            out.state.active_players--;
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> explain_move(const GameState& st, int p, int pl_id, const TurnContext& ctx) {
+    const Placement& pl = ENGINE.placements[pl_id];
+    uint32_t new_mask = st.remaining_mask[p] & ~(1U << pl.piece_id);
+    int pieces_left = __builtin_popcount(new_mask);
+
+    Bitboard new_occ = st.occupied | pl.cells;
+    Bitboard new_ortho = st.own_ortho[p] | pl.ortho;
+    Bitboard new_diag = st.own_diag[p] | pl.diag;
+    Bitboard new_forb = new_occ | new_ortho;
+    Bitboard new_corners = new_diag.and_not(new_forb);
+    int new_c = new_corners.popcount();
+    int delta_c = new_c - ctx.corner_cnt[p];
+
+    int spacious = 0;
+    new_corners.for_each_bit([&](int sq) {
+        if (ENGINE.ortho_neighbors[sq].and_not(new_forb).popcount() >= 2) spacious++;
+    });
+
+    int opp_kills = 0, opp_chokes = 0;
+    for (int o = 0; o < 4; ++o) {
+        if (o == p || st.passed[o]) continue;
+        opp_kills += pl.cells.intersect_count(ctx.corners[o]);
+        opp_chokes += pl.ortho.intersect_count(ctx.corners[o]);
+    }
+
+    std::vector<std::string> reasons;
+    if (pieces_left == 0) {
+        reasons.push_back(pl.piece_id == PC_I1 ? "Full clear +20 bonus" : "Clears final piece (+15)");
+    }
+    if (st.turns_played[p] < 4 && pl.center_score > 6.5) {
+        reasons.push_back("Sprints toward center");
+    }
+    if (pl.piece_id == PC_O4) {
+        reasons.push_back("Dumps high-trap 2x2 O4");
+    } else if (pl.piece_id == PC_U5 || pl.piece_id == PC_V5 || pl.piece_id == PC_I5) {
+        reasons.push_back("Offloads bulky " + PIECE_DEFS[pl.piece_id].name);
+    }
+    if (delta_c >= 2) {
+        reasons.push_back("+" + std::to_string(delta_c) + " open corners");
+    } else if (spacious >= 5) {
+        reasons.push_back(std::to_string(spacious) + " spacious corners");
+    }
+    if (opp_kills > 0) {
+        reasons.push_back("Steals " + std::to_string(opp_kills) + (opp_kills > 1 ? " enemy corners" : " enemy corner"));
+    } else if (opp_chokes >= 2) {
+        reasons.push_back("Chokes enemy frontier");
+    }
+    if (reasons.empty()) {
+        reasons.push_back("Places " + std::to_string((int)pl.size) + "-sq " + PIECE_DEFS[pl.piece_id].name);
+    }
+    if (reasons.size() > 3) reasons.resize(3);
+    return reasons;
+}
+
+std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 4);
+    for (char ch : s) {
+        if (ch == '"' || ch == '\\') out.push_back('\\');
+        out.push_back(ch);
+    }
+    return out;
+}
+
+} // namespace
+
+WASM_EXPORT void init_engine() {
+    if (g_initialized) return;
+    ENGINE.init();
+    build_shape_lookup();
+    g_model.policy.params.assign(EMBEDDED_POLICY_PARAMS, EMBEDDED_POLICY_PARAMS + PolicyNet::NUM_PARAMS);
+    g_model.value.params.assign(EMBEDDED_VALUE_PARAMS, EMBEDDED_VALUE_PARAMS + ValueNet::NUM_PARAMS);
+    g_mg = new MoveGen();
+    std::memset(g_grid, 0, sizeof(g_grid));
+    g_initialized = true;
+}
+
+WASM_EXPORT uint8_t* get_grid_ptr() {
+    return g_grid;
+}
+
+WASM_EXPORT const char* get_result_ptr() {
+    return g_result_json.c_str();
+}
+
+// Fill g_grid with a realistic mid-game 4-player Blokus position for camera-free testing
+WASM_EXPORT void load_demo_board() {
+    init_engine();
+    std::memset(g_grid, 0, sizeof(g_grid));
+    auto place = [](uint8_t col, std::initializer_list<std::pair<int, int>> cells) {
+        for (auto [r, c] : cells) g_grid[r * N + c] = col;
+    };
+    // Blue (1)
+    place(1, {{0,0},{1,0},{1,1},{2,1},{2,2}});
+    place(1, {{3,3},{3,4},{4,2},{4,3},{5,3}});
+    place(1, {{6,4},{7,3},{7,4},{7,5},{8,4}});
+    // Yellow (2)
+    place(2, {{0,19},{1,19},{1,18},{2,18},{2,17}});
+    place(2, {{3,16},{4,16},{4,15},{5,15},{6,15}});
+    place(2, {{7,14},{7,13},{7,12},{8,13},{9,13}});
+    // Red (3)
+    place(3, {{19,19},{18,19},{18,18},{17,18},{17,17}});
+    place(3, {{16,16},{16,15},{15,15},{14,15},{14,14}});
+    place(3, {{13,13},{13,12},{13,11},{13,10},{12,10}});
+    // Green (4)
+    place(4, {{19,0},{18,0},{18,1},{17,1},{17,2}});
+    place(4, {{16,3},{15,3},{14,3},{13,3},{15,4}});
+    place(4, {{12,4},{12,5},{12,6},{11,6},{10,6}});
+}
+
+// Return piece catalog JSON (names + relative cell coords) so JS UI never hardcodes piece definitions
+WASM_EXPORT int get_piece_catalog() {
+    init_engine();
+    std::ostringstream ss;
+    ss << "[";
+    for (int p = 0; p < NUM_PIECES; ++p) {
+        if (p) ss << ",";
+        ss << "{\"id\":" << p << ",\"name\":\"" << PIECE_DEFS[p].name << "\",\"size\":"
+           << PIECE_DEFS[p].cells.size() << ",\"cells\":[";
+        for (size_t i = 0; i < PIECE_DEFS[p].cells.size(); ++i) {
+            if (i) ss << ",";
+            ss << "[" << PIECE_DEFS[p].cells[i].first << "," << PIECE_DEFS[p].cells[i].second << "]";
+        }
+        ss << "]}";
+    }
+    ss << "]";
+    g_result_json = ss.str();
+    return (int)g_result_json.size();
+}
+
+// Main coach API:
+// active_player: 0=Blue, 1=Yellow, 2=Red, 3=Green
+// mcts_sims: 0 = instant RL-MLP, >0 = 4-player Max^n PUCT MCTS simulations
+// override_rem_mask: -1 to use auto-detected remaining mask, else 21-bit bitmask for active_player
+// start_corner_override: -1 for auto corner, or 0..3 for specific board corner on turn 0
+WASM_EXPORT int analyze_board(int active_player, int mcts_sims, int override_rem_mask, int start_corner_override) {
+    init_engine();
+    if (active_player < 0 || active_player > 3) active_player = 0;
+
+    InferredBoard inf = parse_grid_to_state(g_grid);
+    GameState st = inf.state;
+
+    if (override_rem_mask >= 0) {
+        st.remaining_mask[active_player] = (uint32_t)override_rem_mask & ((1U << NUM_PIECES) - 1U);
+        int sq_sum = 0;
+        for (int pc = 0; pc < NUM_PIECES; ++pc) {
+            if (st.remaining_mask[active_player] & (1U << pc)) {
+                sq_sum += (int)PIECE_DEFS[pc].cells.size();
+            }
+        }
+        st.remaining_squares[active_player] = sq_sum;
+        st.passed[active_player] = (st.remaining_mask[active_player] == 0);
+    }
+
+    // Generate legal moves for active_player (handling rotated physical board on Turn 0!)
+    std::vector<int> legal;
+    if (st.turns_played[active_player] == 0 && !st.own_cells[active_player].any()) {
+        std::vector<int> corners_to_try;
+        if (start_corner_override >= 0 && start_corner_override < 4 && !st.occupied.get(START_CORNER[start_corner_override])) {
+            corners_to_try.push_back(START_CORNER[start_corner_override]);
+        } else if (!st.occupied.get(START_CORNER[active_player])) {
+            corners_to_try.push_back(START_CORNER[active_player]);
+        } else {
+            // Board rotated on table: allow any unoccupied corner
+            for (int k = 0; k < 4; ++k) {
+                if (!st.occupied.get(START_CORNER[k])) corners_to_try.push_back(START_CORNER[k]);
+            }
+        }
+        uint32_t mask = st.remaining_mask[active_player];
+        for (int sq : corners_to_try) {
+            for (int pc = 0; pc < NUM_PIECES; ++pc) {
+                if (!(mask & (1U << pc))) continue;
+                for (int pl_id : ENGINE.placements_at[sq][pc]) {
+                    if (!ENGINE.placements[pl_id].cells.intersects(st.occupied)) {
+                        legal.push_back(pl_id);
+                    }
+                }
+            }
+        }
+    } else {
+        g_mg->generate(st, active_player, legal);
+    }
+
+    struct RankedMove {
+        int pl_id;
+        double score;
+        int visits;
+        double confidence;
+    };
+    std::vector<RankedMove> top_moves;
+    TurnContext ctx = build_turn_context(st, active_player);
+
+    if (!legal.empty()) {
+        // Score all legal moves with PolicyNet
+        std::vector<std::pair<double, int>> scored;
+        scored.reserve(legal.size());
+        double feat[ACTION_FEAT_DIM];
+        for (int pl_id : legal) {
+            extract_action_features(st, active_player, pl_id, ctx, feat);
+            double z = g_model.policy.forward_fast(feat);
+            scored.push_back({z, pl_id});
+        }
+        std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+            return a.first > b.first;
+        });
+
+        size_t keep = std::min<size_t>(scored.size(), 14);
+        double max_z = scored[0].first / 1.15;
+        double sum_exp = 0.0;
+        std::vector<double> priors(keep);
+        for (size_t i = 0; i < keep; ++i) {
+            priors[i] = std::exp((scored[i].first / 1.15) - max_z);
+            sum_exp += priors[i];
+        }
+        for (size_t i = 0; i < keep; ++i) priors[i] /= sum_exp;
+
+        if (mcts_sims > 0 && keep > 1) {
+            // Run 4-Player Max^n PUCT MCTS rooted at st with these exact top-K candidates
+            MCTSAgent mcts(g_model, mcts_sims, 14, 1.35);
+            GameState st0 = st;
+            st0.current_player = active_player;
+
+            auto root = std::make_unique<MCTSNode>();
+            root->player_to_move = active_player;
+            root->expanded = true;
+            for (size_t i = 0; i < keep; ++i) {
+                auto ch = std::make_unique<MCTSNode>();
+                ch->move_id = scored[i].second;
+                ch->prior = priors[i];
+                root->children.push_back(std::move(ch));
+            }
+
+            std::vector<MCTSNode*> path;
+            path.reserve(64);
+            std::vector<int> sim_legal;
+            sim_legal.reserve(1024);
+
+            for (int s = 0; s < mcts_sims; ++s) {
+                GameState sim_st = st0;
+                MCTSNode* cur = root.get();
+                path.clear();
+                path.push_back(cur);
+
+                while (cur->expanded && !cur->is_terminal && !cur->children.empty()) {
+                    int act_p = cur->player_to_move;
+                    double sqrt_N = std::sqrt((double)std::max(1, cur->visits));
+                    MCTSNode* best_ch = nullptr;
+                    double best_ucb = -1e18;
+                    for (const auto& ch_ptr : cur->children) {
+                        MCTSNode* ch = ch_ptr.get();
+                        double q = (ch->visits > 0) ? (ch->value_sum[act_p] / ch->visits) : 0.0;
+                        double ucb = q + mcts.c_puct * ch->prior * sqrt_N / (1.0 + ch->visits);
+                        if (ucb > best_ucb) { best_ucb = ucb; best_ch = ch; }
+                    }
+                    if (!best_ch) break;
+                    sim_st.apply_move(act_p, best_ch->move_id);
+                    sim_st.current_player = (act_p + 1) & 3;
+                    cur = best_ch;
+                    path.push_back(cur);
+                }
+
+                std::array<double, 4> leaf_vals = cur->is_terminal
+                    ? sim_st.terminal_utilities()
+                    : mcts.expand_and_eval(cur, sim_st, *g_mg, sim_legal);
+
+                for (MCTSNode* n : path) {
+                    n->visits++;
+                    for (int k = 0; k < 4; ++k) n->value_sum[k] += leaf_vals[k];
+                }
+            }
+
+            std::sort(root->children.begin(), root->children.end(),
+                      [&](const std::unique_ptr<MCTSNode>& a, const std::unique_ptr<MCTSNode>& b) {
+                          if (a->visits != b->visits) return a->visits > b->visits;
+                          double qa = a->visits ? (a->value_sum[active_player] / a->visits) : -1e9;
+                          double qb = b->visits ? (b->value_sum[active_player] / b->visits) : -1e9;
+                          return qa > qb;
+                      });
+
+            size_t out_n = std::min<size_t>(3, root->children.size());
+            for (size_t i = 0; i < out_n; ++i) {
+                const MCTSNode* ch = root->children[i].get();
+                double q = ch->visits ? (ch->value_sum[active_player] / ch->visits) : 0.0;
+                double conf = std::min(1.0, (double)ch->visits / std::max(1, mcts_sims));
+                top_moves.push_back({ch->move_id, q, ch->visits, conf});
+            }
+        } else {
+            size_t out_n = std::min<size_t>(3, keep);
+            for (size_t i = 0; i < out_n; ++i) {
+                top_moves.push_back({scored[i].second, scored[i].first, 0, priors[i]});
+            }
+        }
+    }
+
+    // Serialize compact JSON response
+    std::ostringstream ss;
+    ss << "{";
+    ss << "\"legalCount\":" << legal.size() << ",";
+    ss << "\"mctsSims\":" << mcts_sims << ",";
+    ss << "\"remMasks\":[" << st.remaining_mask[0] << "," << st.remaining_mask[1] << ","
+       << st.remaining_mask[2] << "," << st.remaining_mask[3] << "],";
+    ss << "\"remSquares\":[" << st.remaining_squares[0] << "," << st.remaining_squares[1] << ","
+       << st.remaining_squares[2] << "," << st.remaining_squares[3] << "],";
+    ss << "\"ownCorners\":" << ctx.corner_cnt[active_player] << ",";
+
+    ss << "\"anomalies\":[";
+    for (size_t i = 0; i < inf.anomalies.size(); ++i) {
+        if (i) ss << ",";
+        const auto& a = inf.anomalies[i];
+        ss << "{\"colorId\":" << a.color_id << ",\"reason\":\"" << json_escape(a.reason) << "\",\"cells\":[";
+        for (size_t j = 0; j < a.cells.size(); ++j) {
+            if (j) ss << ",";
+            ss << "[" << a.cells[j].first << "," << a.cells[j].second << "]";
+        }
+        ss << "]}";
+    }
+    ss << "],";
+
+    ss << "\"moves\":[";
+    for (size_t i = 0; i < top_moves.size(); ++i) {
+        if (i) ss << ",";
+        const auto& rm = top_moves[i];
+        const Placement& pl = ENGINE.placements[rm.pl_id];
+        auto reasons = explain_move(st, active_player, rm.pl_id, ctx);
+
+        ss << "{\"rank\":" << (i + 1)
+           << ",\"pieceId\":" << (int)pl.piece_id
+           << ",\"pieceName\":\"" << PIECE_DEFS[pl.piece_id].name << "\""
+           << ",\"size\":" << (int)pl.size
+           << ",\"confidence\":" << (int)std::round(rm.confidence * 100.0)
+           << ",\"visits\":" << rm.visits
+           << ",\"cells\":[";
+        bool first_c = true;
+        pl.cells.for_each_bit([&](int sq) {
+            if (!first_c) ss << ",";
+            first_c = false;
+            ss << "[" << (sq / N) << "," << (sq % N) << "]";
+        });
+        ss << "],\"reasons\":[";
+        for (size_t r = 0; r < reasons.size(); ++r) {
+            if (r) ss << ",";
+            ss << "\"" << json_escape(reasons[r]) << "\"";
+        }
+        ss << "]}";
+    }
+    ss << "]}";
+
+    g_result_json = ss.str();
+    return (int)g_result_json.size();
+}

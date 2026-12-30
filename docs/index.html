@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="description" content="Mobile browser AR Blokus move advisor powered by a self-play RL + PUCT MCTS WebAssembly engine. Point your camera at the board, pick your color, and see the best move projected onto the grid.">
+  <meta name="theme-color" content="#0c0e11">
+  <title>Blokus AR Coach — Camera Move Advisor</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230c0e11'/%3E%3Crect x='5' y='5' width='10' height='10' rx='2' fill='%232563eb'/%3E%3Crect x='17' y='5' width='10' height='10' rx='2' fill='%23eab308'/%3E%3Crect x='17' y='17' width='10' height='10' rx='2' fill='%23dc2626'/%3E%3Crect x='5' y='17' width='10' height='10' rx='2' fill='%2316a34a'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600;9..40,700&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Compact Top HUD Bar -->
+    <header class="top-bar">
+      <div class="brand-group">
+        <h1 class="brand-title">Blokus AR</h1>
+        <span id="status-badge" class="status-badge" role="status" aria-live="polite">Loading WASM…</span>
+      </div>
+
+      <div class="color-picker" role="radiogroup" aria-label="Choose your Blokus color">
+        <button type="button" class="color-chip is-selected" data-color="0" role="radio" aria-checked="true" aria-label="Play as Blue">
+          <span class="swatch swatch-blue" aria-hidden="true"></span>
+          <span class="chip-label">Blue</span>
+        </button>
+        <button type="button" class="color-chip" data-color="1" role="radio" aria-checked="false" aria-label="Play as Yellow">
+          <span class="swatch swatch-yellow" aria-hidden="true"></span>
+          <span class="chip-label">Yellow</span>
+        </button>
+        <button type="button" class="color-chip" data-color="2" role="radio" aria-checked="false" aria-label="Play as Red">
+          <span class="swatch swatch-red" aria-hidden="true"></span>
+          <span class="chip-label">Red</span>
+        </button>
+        <button type="button" class="color-chip" data-color="3" role="radio" aria-checked="false" aria-label="Play as Green">
+          <span class="swatch swatch-green" aria-hidden="true"></span>
+          <span class="chip-label">Green</span>
+        </button>
+      </div>
+
+      <button type="button" id="btn-settings" class="icon-btn" commandfor="settings-dialog" command="show-modal" aria-label="Camera and calibration settings">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        </svg>
+      </button>
+    </header>
+
+    <!-- Full-Bleed Camera & AR Canvas Stage -->
+    <main class="stage" id="ar-stage">
+      <video id="camera-video" autoplay playsinline muted aria-hidden="true"></video>
+      <canvas id="ar-canvas" aria-label="Augmented reality Blokus board overlay"></canvas>
+
+      <!-- Subtle floating hint / anomaly notice -->
+      <div id="stage-toast" class="stage-toast" hidden role="status" aria-live="polite"></div>
+
+      <!-- Compact Move Recommendation Card floating above dock -->
+      <section id="suggestion-card" class="suggestion-card" aria-label="Recommended next move" hidden>
+        <div class="suggestion-top">
+          <div class="piece-preview-wrap">
+            <canvas id="piece-preview-canvas" width="52" height="52" aria-hidden="true"></canvas>
+          </div>
+          <div class="suggestion-meta">
+            <div class="suggestion-header">
+              <strong id="move-title">N5 · 5 squares</strong>
+              <span id="move-engine-tag" class="mono-tag">RL-MCTS</span>
+            </div>
+            <p id="move-reasons" class="move-reasons">Sprints toward center · +4 open corners</p>
+          </div>
+          <button type="button" id="btn-apply-move" class="apply-btn" aria-label="Mark suggested move as played">
+            Apply
+          </button>
+        </div>
+        <div class="suggestion-footer">
+          <div class="rank-tabs" role="tablist" aria-label="Top move options">
+            <button type="button" class="rank-tab is-active" data-rank="0" role="tab" aria-selected="true">#1 Best</button>
+            <button type="button" class="rank-tab" data-rank="1" role="tab" aria-selected="false">#2 Alt</button>
+            <button type="button" class="rank-tab" data-rank="2" role="tab" aria-selected="false">#3 Alt</button>
+          </div>
+          <span id="move-stats" class="mono-meta">0 legal</span>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom Thumb Action Dock -->
+    <footer class="bottom-dock">
+      <button type="button" id="btn-camera" class="dock-btn" aria-label="Start rear camera">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>
+          <circle cx="12" cy="13" r="4"></circle>
+        </svg>
+        <span id="btn-camera-label">Camera</span>
+      </button>
+
+      <button type="button" id="btn-scan" class="dock-btn dock-primary" aria-label="Analyze board and suggest best move">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 7V5a2 2 0 0 1 2-2h2"></path>
+          <path d="M17 3h2a2 2 0 0 1 2 2v2"></path>
+          <path d="M21 17v2a2 2 0 0 1-2 2h-2"></path>
+          <path d="M7 21H5a2 2 0 0 1-2-2v-2"></path>
+          <circle cx="12" cy="12" r="3"></circle>
+        </svg>
+        <span id="btn-scan-label">Suggest Move</span>
+      </button>
+
+      <button type="button" id="btn-edit" class="dock-btn" aria-pressed="false" aria-label="Toggle tap-to-edit board cells">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 20h9"></path>
+          <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path>
+        </svg>
+        <span>Edit</span>
+      </button>
+
+      <button type="button" id="btn-pieces" class="dock-btn" commandfor="pieces-dialog" command="show-modal" aria-label="View and adjust remaining pieces">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="3" width="7" height="7"></rect>
+          <rect x="14" y="3" width="7" height="7"></rect>
+          <rect x="14" y="14" width="7" height="7"></rect>
+          <rect x="3" y="14" width="7" height="7"></rect>
+        </svg>
+        <span id="btn-pieces-label">Pieces</span>
+      </button>
+    </footer>
+  </div>
+
+  <!-- Hidden file input for photo upload fallback -->
+  <input type="file" id="photo-input" accept="image/*" capture="environment" hidden>
+
+  <!-- Native Modal Dialog: Pieces Inventory -->
+  <dialog id="pieces-dialog" class="sheet-dialog" aria-labelledby="pieces-dialog-title">
+    <div class="dialog-header">
+      <div>
+        <h2 id="pieces-dialog-title">Your Remaining Pieces</h2>
+        <p id="pieces-subtitle" class="dialog-sub">Auto-detected from the board. Tap any piece to override.</p>
+      </div>
+      <button type="button" class="icon-btn" commandfor="pieces-dialog" command="close" aria-label="Close pieces dialog">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
+    </div>
+    <div id="pieces-grid" class="pieces-grid"></div>
+    <div class="dialog-footer">
+      <button type="button" id="btn-reset-overrides" class="secondary-btn">Use Auto-Detected</button>
+      <button type="button" class="primary-btn" commandfor="pieces-dialog" command="close">Done</button>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Dialog: Camera, Source & AI Settings -->
+  <dialog id="settings-dialog" class="sheet-dialog" aria-labelledby="settings-dialog-title">
+    <div class="dialog-header">
+      <div>
+        <h2 id="settings-dialog-title">AR &amp; Engine Settings</h2>
+        <p class="dialog-sub">Align the 4 corner handles with the physical Blokus grid.</p>
+      </div>
+      <button type="button" class="icon-btn" commandfor="settings-dialog" command="close" aria-label="Close settings dialog">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
+    </div>
+
+    <div class="settings-body">
+      <div class="setting-group">
+        <span class="setting-label">Board Input Source</span>
+        <div class="source-row">
+          <button type="button" id="src-camera" class="secondary-btn">Rear Camera</button>
+          <button type="button" id="src-photo" class="secondary-btn">Upload Photo</button>
+          <button type="button" id="src-demo" class="secondary-btn">Demo Board</button>
+        </div>
+      </div>
+
+      <div class="setting-group">
+        <div class="setting-row-head">
+          <label for="ai-mode-select" class="setting-label">WebAssembly AI Depth</label>
+        </div>
+        <select id="ai-mode-select" class="select-input">
+          <option value="96" selected>Deep RL-MCTS (96 sims)</option>
+          <option value="48">Balanced RL-MCTS (48 sims)</option>
+          <option value="0">Instant RL-MLP (Live)</option>
+        </select>
+      </div>
+
+      <div class="setting-group">
+        <div class="setting-row-head">
+          <label for="sat-slider" class="setting-label">Color Detection Sensitivity</label>
+          <span id="sat-value" class="mono-meta">0.28</span>
+        </div>
+        <input type="range" id="sat-slider" min="0.12" max="0.50" step="0.02" value="0.28">
+        <p class="setting-hint">Lower if colored tiles look faded; raise if empty white squares are misread as colored.</p>
+      </div>
+
+      <div class="setting-group">
+        <label class="toggle-row">
+          <input type="checkbox" id="chk-live-scan" checked>
+          <span>Continuous live AR scanning while camera is active</span>
+        </label>
+        <label class="toggle-row">
+          <input type="checkbox" id="chk-show-dots" checked>
+          <span>Show detected cell color dots on grid</span>
+        </label>
+      </div>
+
+      <div class="setting-group">
+        <span class="setting-label">Board Controls</span>
+        <div class="source-row">
+          <button type="button" id="btn-reset-quad" class="secondary-btn">Reset Quad</button>
+          <button type="button" id="btn-clear-board" class="secondary-btn">Clear Board</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="dialog-footer">
+      <a class="link-btn" href="https://github.com/n0531m/blokus-playbook/blob/main/PLAYBOOK.md" target="_blank" rel="noopener">Read Playbook</a>
+      <button type="button" class="primary-btn" commandfor="settings-dialog" command="close">Close</button>
+    </div>
+  </dialog>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

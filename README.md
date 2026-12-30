@@ -4,11 +4,17 @@ A simulation-backed **Blokus Strategy Playbook**, a fast C++20 bitboard engine, 
 
 ## Contents
 
+- **[docs/](docs/)** — **Mobile Browser AR Blokus Coach** (published via GitHub Pages):
+  - Rear-camera live viewfinder (`getUserMedia`) + Photo Upload + Demo Board fallback.
+  - 4-corner draggable projective homography quad (`3×3` DLT) with adaptive white-balanced HSV 20×20 color scanning, temporal stabilization, and tap-to-edit cell correction.
+  - Color selector (**Blue / Yellow / Red / Green**) and automatic connected-component piece tracking.
+  - **Compiled WebAssembly (`docs/wasm/blokus_coach.wasm`, 230 KB):** All Blokus rules, shape recognition, embedded RL `PolicyNet`/`ValueNet` weights, and 4-player Max$^n$ PUCT MCTS run inside binary WASM — zero model weights or AI logic exposed in HTML/JS.
 - **[PLAYBOOK.md](PLAYBOOK.md)** — Complete human-readable Blokus strategy guide backed by 12,500+ heuristic simulations and self-play RL feature discovery:
   - Five Golden Rules & turn-by-turn decision flowchart
   - Opening blueprints (`W5 → F5 → X5/N5`), mid-game frontier tactics, and endgame packing rules
   - Piece-by-piece danger rankings (why `O4` is stranded in 68–83% of games)
   - 4-player vs. 2-player strategic shifts, turn-order adjustments, and RL-discovered insights
+- **[src/wasm_coach.cpp](src/wasm_coach.cpp)** & **[scripts/embed_weights.py](scripts/embed_weights.py)** — Emscripten C++20 → WebAssembly build pipeline (`make wasm`).
 - **[src/blokus_engine.hpp](src/blokus_engine.hpp)** — Shared 400-cell bitboard Blokus engine (exact 21 polyominoes, 91 unique orientations, 30,433 static placements) and heuristic bots.
 - **[src/rl_agent.hpp](src/rl_agent.hpp)** — Self-play RL + search architecture:
   - **PolicyNet (`38 → 48 tanh + residual linear skip → 1`, 1,958 params):** Evaluates legal afterstates across phase, piece-specific hand indicators, spacious corner quality, 2-step expansion volume, frontier spread, and opponent corner pressure.
