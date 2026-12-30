@@ -13,6 +13,16 @@ void load_demo_board();
 int get_piece_catalog();
 int analyze_board(int active_player, int mcts_sims, int override_rem_mask,
                   int start_corner_override, int two_player_mode);
+uint8_t* get_prev_ptr();
+int analyze_transition(int two_player_mode);
+}
+
+// Run analyze_transition(prev -> cur) and return JSON
+static std::string transition(const uint8_t* prev, const uint8_t* cur) {
+    std::memcpy(get_prev_ptr(), prev, 400);
+    std::memcpy(get_grid_ptr(), cur, 400);
+    analyze_transition(0);
+    return std::string(get_result_ptr());
 }
 
 static void expect_contains(const std::string& hay, const std::string& needle, const char* ctx) {
@@ -118,6 +128,53 @@ int main() {
     std::string ov_json(get_result_ptr());
     expect_contains(ov_json, "\"pieceName\":\"I1\"", "override mask restricts to I1");
     std::cout << "[TEST] Remaining-piece override mask check passed.\n";
+
+    // 7. Temporal move detection & legality (analyze_transition)
+    {
+        load_demo_board();
+        uint8_t demo[400];
+        std::memcpy(demo, grid, 400);
+        uint8_t cur[400];
+
+        std::string none = transition(demo, demo);
+        expect_contains(none, "\"status\":\"none\"", "transition none");
+
+        std::memcpy(cur, demo, 400); cur[9 * 20 + 5] = 1; // Blue I1 diagonal to X5 tip (8,4)
+        std::string ok = transition(demo, cur);
+        expect_contains(ok, "\"status\":\"move\",\"player\":0", "legal move status");
+        expect_contains(ok, "\"pieceName\":\"I1\"", "legal move piece");
+        expect_contains(ok, "\"legal\":true", "legal move flag");
+        expect_contains(ok, "\"nextPlayer\":1", "Blue -> Yellow next");
+
+        uint8_t after1[400];
+        std::memcpy(after1, cur, 400);
+        cur[9 * 20 + 3] = 1; // second I1 for Blue
+        std::string dup = transition(after1, cur);
+        expect_contains(dup, "{\"code\":\"piece_already_used\",\"piece\":\"I1\"}", "duplicate piece violation");
+
+        std::memcpy(cur, demo, 400); cur[8 * 20 + 5] = 1; // edge-touches Blue X5
+        expect_contains(transition(demo, cur), "{\"code\":\"edge_contact\"}", "edge contact violation");
+
+        std::memcpy(cur, demo, 400); cur[12 * 20 + 12] = 1; // isolated Blue cell
+        expect_contains(transition(demo, cur), "{\"code\":\"no_corner_contact\"}", "no corner contact violation");
+
+        std::memcpy(cur, demo, 400); cur[0] = 0; // removed cell -> resync
+        expect_contains(transition(demo, cur), "\"status\":\"changed\"", "changed status");
+
+        std::memcpy(cur, demo, 400); cur[9 * 20 + 5] = 1; cur[10 * 20 + 14] = 2;
+        expect_contains(transition(demo, cur), "\"status\":\"multi_color\"", "multi colour status");
+
+        uint8_t empty[400] = {};
+        std::memset(cur, 0, 400); cur[0] = 1;
+        std::string first = transition(empty, cur);
+        expect_contains(first, "\"legal\":true", "first move on corner legal");
+        std::memset(cur, 0, 400); cur[5 * 20 + 5] = 1;
+        expect_contains(transition(empty, cur), "{\"code\":\"not_on_start_corner\"}", "first move off corner");
+
+        std::memset(cur, 0, 400); cur[0] = 1; cur[1] = 1; cur[2] = 1; cur[3] = 1; cur[4] = 1; cur[5] = 1;
+        expect_contains(transition(empty, cur), "{\"code\":\"unknown_shape\",\"size\":6}", "unknown shape");
+        std::cout << "[TEST] Temporal transition detection & legality check passed.\n";
+    }
 
     std::cout << "[PASS] All wasm_coach native regression tests passed!\n";
     return 0;

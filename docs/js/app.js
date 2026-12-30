@@ -13,9 +13,11 @@ import {
 import {
   DICT,
   detectInitialLang,
+  renderCoded,
   saveLang,
   translateAnomaly,
 } from './i18n.js';
+import { GameTracker } from './game_tracker.js';
 import {
   MotionGate,
   QuadTracker,
@@ -81,6 +83,8 @@ const dom = {
   chkAutoTrack: document.getElementById('chk-auto-track'),
   chkLiveScan: document.getElementById('chk-live-scan'),
   chkShowDots: document.getElementById('chk-show-dots'),
+  chkAutoAdvance: document.getElementById('chk-auto-advance'),
+  btnUndoMove: document.getElementById('btn-undo-move'),
 };
 
 // Offscreen canvas for sampling video/photo pixels
@@ -133,6 +137,10 @@ const state = {
   repairedMap: new Map(), // sq -> repaired class value
   stabilizer: new TemporalGridStabilizer(5),
   overrideMask: [-1, -1, -1, -1],
+
+  // Temporal game tracking (move detection, auto-advance, undo)
+  tracker: new GameTracker({ liveStableScans: 2 }),
+  autoAdvance: true,
 
   analysis: null,
   selectedRank: 0,
@@ -301,6 +309,7 @@ function applyLanguage(lang, persist = true) {
   dom.btnLang.setAttribute('aria-label', tr.langToggleAria);
   dom.btnSettings.setAttribute('aria-label', tr.settingsAria);
   dom.colorPickerEl.setAttribute('aria-label', tr.colorPickerAria);
+  dom.btnUndoMove.setAttribute('aria-label', tr.undoAria);
   const playbookLink = document.getElementById('link-playbook');
   if (playbookLink) {
     playbookLink.href = state.lang === 'ja'
@@ -515,9 +524,12 @@ const coach = new CoachClient({
   },
   onDemo: (grid) => {
     state.grid = grid;
+    state.tracker.reset(grid);
+    syncUndoButton();
     requestAnalysis(true);
   },
-  onResult: (_reqId, data) => {
+  onResult: (_reqId, data, ctx) => {
+    const moveShown = reconcileTracker(data, ctx);
     state.analysis = data;
     state.selectedRank = 0;
 
@@ -534,7 +546,7 @@ const coach = new CoachClient({
     updateSuggestionUI();
     updatePiecesBadge();
 
-    if (data.anomalies && data.anomalies.length > 0 && !state.editMode && !state.calibrating) {
+    if (!moveShown && data.anomalies && data.anomalies.length > 0 && !state.editMode && !state.calibrating) {
       const msg = translateAnomaly(data.anomalies[0].reason, state.lang);
       showToast(t().toastAnomaly(msg), true, 3800);
     }
@@ -551,15 +563,90 @@ function requestAnalysis(useDeepSearch = true) {
   if (useDeepSearch && sims > 0) {
     dom.moveEngineTagEl.textContent = t().thinkingTag;
   }
+  // Move detection is paused while painting/calibrating; edits are diffed once on leaving Edit mode
+  const trackerEnabled = !state.editMode && !state.calibrating;
+  const live = state.sourceMode === 'camera' && !state.isFrozen;
+  const prevGrid = trackerEnabled ? state.tracker.prevFor(state.grid, { live }) : null;
   coach.analyze({
     grid: state.grid,
     probs: state.cellProbs,
+    prevGrid,
     activePlayer: state.activePlayer,
+    autoAdvance: state.autoAdvance,
     mctsSims: sims,
-    overrideMask: state.overrideMask[state.activePlayer],
+    overrideMasks: state.overrideMask,
     startCorner: -1,
     twoPlayerMode: state.twoPlayerMode,
+    context: { grid: new Uint8Array(state.grid), activePlayer: state.activePlayer, trackerEnabled },
   });
+}
+
+function syncUndoButton() {
+  dom.btnUndoMove.disabled = !state.tracker.canUndo;
+}
+
+function setActivePlayer(colId, { analyze = true } = {}) {
+  state.activePlayer = colId;
+  document.querySelectorAll('.color-chip').forEach((b) => {
+    const sel = Number(b.dataset.color) === colId;
+    b.classList.toggle('is-selected', sel);
+    b.setAttribute('aria-checked', sel ? 'true' : 'false');
+  });
+  if (state.editMode) setBrushColor(colId + 1);
+  syncDynamicLabels();
+  if (analyze) requestAnalysis(true);
+}
+
+// Apply a coach result to the temporal tracker; returns true if a move toast was shown
+function reconcileTracker(data, ctx) {
+  if (!ctx || !ctx.trackerEnabled) return false;
+  const ev = state.tracker.commit(ctx.grid, data.transition, ctx.activePlayer);
+  syncUndoButton();
+  if (ev.type !== 'move') return false;
+
+  const mv = ev.move;
+  const tr = t();
+  if (state.overrideMask[mv.player] >= 0 && mv.pieceId >= 0) {
+    state.overrideMask[mv.player] &= ~(1 << mv.pieceId);
+  }
+  if (!mv.legal) {
+    const why = mv.violations.map((v) => renderCoded(v, state.lang, 'viol')).join(', ');
+    showToast(tr.toastIllegalMove(colorName(mv.player), mv.pieceName, why), true, 5200);
+    return true;
+  }
+  // Only follow the auto-advance if the user didn't pick another colour while the request was in flight
+  if (data.activePlayer !== state.activePlayer && state.activePlayer === ctx.activePlayer) {
+    setActivePlayer(data.activePlayer, { analyze: false });
+  }
+  if (mv.nextPlayer >= 0) {
+    showToast(tr.toastMoveDetected(colorName(mv.player), mv.pieceName, colorName(mv.nextPlayer)), false, 3200);
+  } else {
+    showToast(tr.toastMoveDetectedEnd(colorName(mv.player), mv.pieceName), false, 4200);
+  }
+  return true;
+}
+
+function undoLastMove() {
+  const entry = state.tracker.undo();
+  if (!entry) {
+    showToast(t().toastNothingToUndo, false, 2000);
+    return;
+  }
+  if (state.sourceMode === 'camera' && !state.isFrozen) {
+    // The physical board still shows the piece: keep the scan, only roll back whose turn it is
+    state.tracker.rebase(state.grid);
+  } else {
+    state.grid = entry.grid;
+    state.repairedMap.clear();
+    state.cellProbs = null;
+    state.cellConfidence = null;
+  }
+  if (entry.move && state.overrideMask[entry.move.player] >= 0 && entry.move.pieceId >= 0) {
+    state.overrideMask[entry.move.player] |= (1 << entry.move.pieceId);
+  }
+  syncUndoButton();
+  setActivePlayer(entry.activePlayer);
+  showToast(t().toastUndone(colorName(entry.activePlayer)), false, 2400);
 }
 
 // 5-Color Brush selection helpers
@@ -584,6 +671,7 @@ function setEditMode(enabled) {
     showToast(t().toastEditOn, false, 3000);
   } else {
     showToast(t().toastEditOff, false, 1600);
+    requestAnalysis(true); // diff the edited board against the last committed one
   }
   syncTrackPill();
 }
@@ -668,6 +756,8 @@ async function startCamera() {
     state.isFrozen = false;
     state.frozenCanvas = null;
     resetTransientState({ resetTracker: true, clearProbs: true });
+    state.tracker.reset(null); // first stable live scan becomes the baseline
+    syncUndoButton();
     setStatus('statusLive', 'is-live');
     syncDynamicLabels();
     showToast(t().toastCameraHint, false, 4500);
@@ -885,20 +975,11 @@ document.getElementById('btn-calib-cancel').addEventListener('click', () => stop
 
 document.querySelectorAll('.color-chip').forEach((btn) => {
   btn.addEventListener('click', () => {
-    const colId = Number(btn.dataset.color);
-    state.activePlayer = colId;
-    document.querySelectorAll('.color-chip').forEach((b) => {
-      const sel = Number(b.dataset.color) === colId;
-      b.classList.toggle('is-selected', sel);
-      b.setAttribute('aria-checked', sel ? 'true' : 'false');
-    });
-    if (state.editMode) setBrushColor(colId + 1);
-    syncDynamicLabels();
-    requestAnalysis(true);
+    setActivePlayer(Number(btn.dataset.color));
   });
 });
 
-document.querySelectorAll('.rank-tab').forEach((btn) => {
+document.querySelectorAll('.rank-tabs .rank-tab').forEach((btn) => {
   btn.addEventListener('click', () => {
     state.selectedRank = Number(btn.dataset.rank);
     updateSuggestionUI();
@@ -1008,6 +1089,8 @@ dom.photoInput.addEventListener('change', (e) => {
     state.photoImage = img;
     state.isFrozen = false;
     resetTransientState({ resetTracker: true, clearProbs: true });
+    state.tracker.reset(null);
+    syncUndoButton();
     setStatus('statusPhoto', 'is-frozen');
     syncDynamicLabels();
     const snapped = autoSnapBoardQuad(true);
@@ -1072,6 +1155,8 @@ dom.chkAutoTrack.addEventListener('change', () => {
 });
 dom.chkLiveScan.addEventListener('change', () => { state.liveScanEnabled = dom.chkLiveScan.checked; });
 dom.chkShowDots.addEventListener('change', () => { state.showCellDots = dom.chkShowDots.checked; });
+dom.chkAutoAdvance.addEventListener('change', () => { state.autoAdvance = dom.chkAutoAdvance.checked; });
+dom.btnUndoMove.addEventListener('click', undoLastMove);
 
 document.getElementById('btn-auto-snap').addEventListener('click', () => {
   dom.settingsDialog.close();
@@ -1089,6 +1174,8 @@ document.getElementById('btn-reset-quad').addEventListener('click', () => {
 document.getElementById('btn-clear-board').addEventListener('click', () => {
   state.grid.fill(0);
   resetTransientState({ clearProbs: true, clearOverrides: true });
+  state.tracker.reset(state.grid); // empty board baseline: next placement is detected as a first move
+  syncUndoButton();
   requestAnalysis(true);
   dom.settingsDialog.close();
   showToast(t().toastCleared, false, 2000);

@@ -920,3 +920,9 @@ input[type="range"] {
   color: #93c5fd;
   padding-inline: 4px;
 }
+
+/* Undo last detected move (temporal game tracker) */
+.undo-btn {
+  margin-left: auto;
+  margin-right: 8px;
+}

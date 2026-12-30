@@ -1,5 +1,6 @@
 // Non-blocking Web Worker + main-thread fallback client for the compiled Blokus WASM coach
 import createBlokusCoach from '../wasm/blokus_coach.mjs';
+import { initCoachModule, readDemoGrid, runAnalyze } from './coach_core.js';
 
 export class CoachClient {
   constructor({ onReady, onDemo, onResult, onError }) {
@@ -10,12 +11,12 @@ export class CoachClient {
 
     this.worker = null;
     this.mainWasm = null;
-    this.mainGridPtr = 0;
-    this.mainProbsPtr = 0;
+    this.mainPtrs = null;
     this.pieceCatalog = [];
     this.ready = false;
     this.busy = false;
     this.latestRequestId = 0;
+    this.latestContext = null;
   }
 
   async init() {
@@ -47,7 +48,7 @@ export class CoachClient {
     } else if (msg.type === 'result') {
       if (msg.requestId !== this.latestRequestId) return;
       this.busy = false;
-      this.onResult?.(msg.requestId, msg.data);
+      this.onResult?.(msg.requestId, msg.data, this.latestContext);
     } else if (msg.type === 'error') {
       if (msg.requestId === this.latestRequestId) this.busy = false;
       this.onError?.(msg.message);
@@ -57,11 +58,9 @@ export class CoachClient {
   async _initMainThreadFallback() {
     try {
       this.mainWasm = await createBlokusCoach();
-      this.mainWasm._init_engine();
-      this.mainGridPtr = this.mainWasm._get_grid_ptr();
-      this.mainProbsPtr = this.mainWasm._get_probs_ptr();
-      this.mainWasm._get_piece_catalog();
-      this.pieceCatalog = JSON.parse(this.mainWasm.UTF8ToString(this.mainWasm._get_result_ptr()));
+      const res = initCoachModule(this.mainWasm);
+      this.mainPtrs = res.ptrs;
+      this.pieceCatalog = res.catalog;
       this.ready = true;
       this.onReady?.(this.pieceCatalog);
     } catch (err) {
@@ -73,51 +72,48 @@ export class CoachClient {
     if (this.worker) {
       this.worker.postMessage({ type: 'load_demo', requestId: this.latestRequestId });
     } else if (this.mainWasm) {
-      this.mainWasm._load_demo_board();
-      const grid = new Uint8Array(this.mainWasm.HEAPU8.subarray(this.mainGridPtr, this.mainGridPtr + 400));
-      this.onDemo?.(grid);
+      this.onDemo?.(readDemoGrid(this.mainWasm, this.mainPtrs));
     }
   }
 
-  analyze({ grid, probs, activePlayer, mctsSims, overrideMask, startCorner = -1, twoPlayerMode = false }) {
+  /**
+   * Request analysis. When prevGrid is given, the coach first detects the move between prevGrid and
+   * grid and (if autoAdvance and the move is legal) analyzes for the next seat instead of activePlayer.
+   * `context` is echoed back to onResult so callers can reconcile state with the exact grid analyzed.
+   */
+  analyze({
+    grid, probs, prevGrid = null, activePlayer, autoAdvance = true, mctsSims,
+    overrideMasks, startCorner = -1, twoPlayerMode = false, context = null,
+  }) {
     if (!this.ready) return null;
     const reqId = ++this.latestRequestId;
+    this.latestContext = context;
+    const payload = {
+      type: 'analyze',
+      requestId: reqId,
+      grid: new Uint8Array(grid),
+      probs: probs ? new Uint8Array(probs) : null,
+      prevGrid: prevGrid ? new Uint8Array(prevGrid) : null,
+      activePlayer,
+      autoAdvance,
+      mctsSims,
+      overrideMasks: [...overrideMasks],
+      startCorner,
+      twoPlayerMode,
+    };
 
     if (this.worker) {
       this.busy = true;
-      const gridCopy = new Uint8Array(grid);
-      const probsCopy = probs ? new Uint8Array(probs) : null;
-      const transfers = probsCopy ? [gridCopy.buffer, probsCopy.buffer] : [gridCopy.buffer];
-      this.worker.postMessage(
-        {
-          type: 'analyze',
-          requestId: reqId,
-          grid: gridCopy,
-          probs: probsCopy,
-          activePlayer,
-          mctsSims,
-          overrideMask,
-          startCorner,
-          twoPlayerMode,
-        },
-        transfers,
-      );
+      const transfers = [payload.grid.buffer];
+      if (payload.probs) transfers.push(payload.probs.buffer);
+      if (payload.prevGrid) transfers.push(payload.prevGrid.buffer);
+      this.worker.postMessage(payload, transfers);
       return reqId;
     }
 
     if (!this.mainWasm) return null;
-    this.mainWasm.HEAPU8.set(grid, this.mainGridPtr);
-    if (probs && probs.length === 2000) {
-      this.mainWasm.HEAPU8.set(probs, this.mainProbsPtr);
-    } else {
-      this.mainWasm.HEAPU8.fill(0, this.mainProbsPtr, this.mainProbsPtr + 2000);
-    }
-    const t0 = performance.now();
-    this.mainWasm._analyze_board(activePlayer, mctsSims, overrideMask, startCorner, twoPlayerMode ? 1 : 0);
-    const elapsed = Math.round(performance.now() - t0);
-    const data = JSON.parse(this.mainWasm.UTF8ToString(this.mainWasm._get_result_ptr()));
-    data.elapsedMs = elapsed;
-    this.onResult?.(reqId, data);
+    const data = runAnalyze(this.mainWasm, this.mainPtrs, payload);
+    this.onResult?.(reqId, data, context);
     return reqId;
   }
 }

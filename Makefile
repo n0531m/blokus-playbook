@@ -17,7 +17,7 @@ wasm:
 	em++ -O3 -std=c++20 src/wasm_coach.cpp -o docs/wasm/blokus_coach.mjs \
 		-sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createBlokusCoach \
 		-sENVIRONMENT=web,worker,node -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=33554432 \
-		-sEXPORTED_FUNCTIONS='["_init_engine","_get_grid_ptr","_get_probs_ptr","_get_result_ptr","_load_demo_board","_get_piece_catalog","_analyze_board"]' \
+		-sEXPORTED_FUNCTIONS='["_init_engine","_get_grid_ptr","_get_probs_ptr","_get_result_ptr","_load_demo_board","_get_piece_catalog","_analyze_board","_get_prev_ptr","_analyze_transition"]' \
 		-sEXPORTED_RUNTIME_METHODS='["UTF8ToString","HEAPU8"]'
 	python3 scripts/wasm_build_info.py
 
@@ -42,6 +42,7 @@ test: $(BUILD)/blokus_sim $(BUILD)/test_wasm_coach
 	./$(BUILD)/test_wasm_coach
 	node tests/test_vision.mjs
 	node tests/test_wasm_smoke.mjs
+	node tests/test_game_tracker.mjs
 	python3 scripts/wasm_build_info.py --check
 
 # Smoke-test only the shipped WASM artifact

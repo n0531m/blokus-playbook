@@ -73,7 +73,7 @@ export function renderSuggestionCard({ state, tr, colorName, dom }) {
     dom.moveStatsEl.textContent = tr.noLegalStats;
     dom.btnApplyMove.hidden = true;
     dom.previewCtx.clearRect(0, 0, dom.previewCanvas.width, dom.previewCanvas.height);
-    document.querySelectorAll('.rank-tab').forEach((btn, i) => {
+    document.querySelectorAll('.rank-tabs .rank-tab').forEach((btn, i) => {
       btn.disabled = true;
       btn.textContent = tr.rankTab(i + 1, '');
     });
@@ -96,7 +96,7 @@ export function renderSuggestionCard({ state, tr, colorName, dom }) {
 
   drawPieceMini(dom.previewCtx, dom.previewCanvas.width, dom.previewCanvas.height, mv.cells, color.hex);
 
-  document.querySelectorAll('.rank-tab').forEach((btn, i) => {
+  document.querySelectorAll('.rank-tabs .rank-tab').forEach((btn, i) => {
     const avail = i < data.moves.length;
     btn.disabled = !avail;
     btn.classList.toggle('is-active', i === idx);

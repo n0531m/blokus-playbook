@@ -123,6 +123,7 @@
             <button type="button" class="rank-tab" data-rank="1" role="tab" aria-selected="false">#2</button>
             <button type="button" class="rank-tab" data-rank="2" role="tab" aria-selected="false">#3</button>
           </div>
+          <button type="button" id="btn-undo-move" class="rank-tab undo-btn" data-i18n="undoBtn" aria-label="Undo last detected move" disabled>Undo</button>
           <span id="move-stats" class="mono-meta">0 legal</span>
         </div>
       </section>
@@ -283,6 +284,10 @@
         <label class="toggle-row">
           <input type="checkbox" id="chk-live-scan" checked>
           <span data-i18n="chkLiveScan">Continuous live AR scanning while camera is active</span>
+        </label>
+        <label class="toggle-row">
+          <input type="checkbox" id="chk-auto-advance" checked>
+          <span data-i18n="chkAutoAdvance">Detect each placed piece and auto-advance to the next player</span>
         </label>
         <label class="toggle-row">
           <input type="checkbox" id="chk-show-dots" checked>

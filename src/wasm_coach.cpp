@@ -30,6 +30,9 @@ MoveGen* g_mg = nullptr;
 // Shared 20x20 grid buffer (0=empty, 1=Blue, 2=Yellow, 3=Red, 4=Green)
 uint8_t g_grid[NUM_CELLS];
 
+// Previous committed grid for temporal move detection (analyze_transition)
+uint8_t g_prev[NUM_CELLS];
+
 // Optional per-cell 5-class probabilities (0..255, layout sq*5 + cls); all-zero = hard-locked cells
 uint8_t g_probs[NUM_CELLS * 5];
 
@@ -88,6 +91,7 @@ struct CodedMsg {
 
 CodedMsg reason_code(const char* code) { return {code, {}}; }
 CodedMsg anomaly_code(const char* code) { return {code, {}}; }
+CodedMsg violation_code(const char* code) { return {code, {}}; }
 CodedMsg& with_int(CodedMsg& m, const char* k, int v) { m.params.push_back({k, std::to_string(v)}); return m; }
 CodedMsg& with_str(CodedMsg& m, const char* k, const std::string& v) { m.params.push_back({k, "\"" + v + "\""}); return m; }
 
@@ -698,6 +702,149 @@ WASM_EXPORT int analyze_board(int active_player, int mcts_sims, int override_rem
     }
     ss << "]}";
 
+    g_result_json = ss.str();
+    return (int)g_result_json.size();
+}
+
+WASM_EXPORT uint8_t* get_prev_ptr() {
+    return g_prev;
+}
+
+// Temporal move detection between the previously committed grid (g_prev) and the new scan (g_grid).
+// Emits JSON:
+//   {"status":"none"|"move"|"changed"|"multi_color", "player":X, "pieceId":id, "pieceName":"W5",
+//    "cells":[[r,c],...], "legal":bool, "violations":[{code,...}], "nextPlayer":n, "colors":[...]}
+// - "changed": previously occupied cells were removed/recoloured (scan correction, undo) -> caller resyncs
+// - "multi_color": several colours appeared at once (missed scans) -> caller resyncs without auto-advance
+// - "move": exactly one colour added cells; Blokus legality of that placement is validated against g_prev
+// nextPlayer follows physical clockwise seat order and skips colours that have no legal move (-1 = game over).
+WASM_EXPORT int analyze_transition(int two_player_mode) {
+    init_engine();
+    bool is_2p = (two_player_mode != 0);
+
+    std::vector<int> added;
+    int changed = 0;
+    int color_seen[5] = {0, 0, 0, 0, 0};
+    for (int sq = 0; sq < NUM_CELLS; ++sq) {
+        uint8_t a = g_prev[sq] <= 4 ? g_prev[sq] : 0;
+        uint8_t b = g_grid[sq] <= 4 ? g_grid[sq] : 0;
+        if (a == b) continue;
+        if (a != 0) { changed++; continue; }
+        added.push_back(sq);
+        color_seen[b]++;
+    }
+
+    std::ostringstream ss;
+    if (changed > 0) {
+        ss << "{\"status\":\"changed\",\"changedCells\":" << changed << "}";
+        g_result_json = ss.str();
+        return (int)g_result_json.size();
+    }
+    if (added.empty()) {
+        g_result_json = "{\"status\":\"none\"}";
+        return (int)g_result_json.size();
+    }
+    int ncolors = 0, color = 0;
+    for (int c = 1; c <= 4; ++c) if (color_seen[c]) { ncolors++; color = c; }
+    if (ncolors > 1) {
+        ss << "{\"status\":\"multi_color\",\"colors\":[";
+        bool first = true;
+        for (int c = 1; c <= 4; ++c) if (color_seen[c]) { if (!first) ss << ","; first = false; ss << (c - 1); }
+        ss << "]}";
+        g_result_json = ss.str();
+        return (int)g_result_json.size();
+    }
+
+    const int X = color - 1;
+    InferredBoard before = parse_grid_to_state(g_prev, is_2p);
+    InferredBoard after = parse_grid_to_state(g_grid, is_2p);
+    std::vector<CodedMsg> violations;
+
+    // Added cells must form exactly one 4-connected polyomino
+    uint8_t in_added[NUM_CELLS] = {};
+    for (int sq : added) in_added[sq] = 1;
+    std::vector<std::pair<int, int>> cells;
+    {
+        uint8_t vis[NUM_CELLS] = {};
+        std::vector<int> stack = {added[0]};
+        vis[added[0]] = 1;
+        while (!stack.empty()) {
+            int cur = stack.back(); stack.pop_back();
+            int r = cur / N, c = cur % N;
+            cells.push_back({r, c});
+            ENGINE.ortho_neighbors[cur].for_each_bit([&](int nsq) {
+                if (in_added[nsq] && !vis[nsq]) { vis[nsq] = 1; stack.push_back(nsq); }
+            });
+        }
+    }
+    int piece_id = -1;
+    if (cells.size() != added.size()) {
+        CodedMsg m = violation_code("multiple_pieces");
+        violations.push_back(with_int(m, "n", (int)added.size()));
+    } else {
+        auto it = g_shape_to_piece.find(canonical_key(cells));
+        if (it == g_shape_to_piece.end()) {
+            CodedMsg m = violation_code("unknown_shape");
+            violations.push_back(with_int(m, "size", (int)cells.size()));
+        } else {
+            piece_id = it->second;
+            if (before.used_mask[X] & (1U << piece_id)) {
+                CodedMsg m = violation_code("piece_already_used");
+                violations.push_back(with_str(m, "piece", PIECE_DEFS[piece_id].name));
+            }
+        }
+    }
+
+    // Placement rules relative to the colour's existing pieces
+    const Bitboard& own = before.state.own_cells[X];
+    bool edge_contact = false, corner_contact = false, on_start = false;
+    for (int sq : added) {
+        if (ENGINE.ortho_neighbors[sq].intersects(own)) edge_contact = true;
+        if (before.state.own_diag[X].get(sq)) corner_contact = true;
+        for (int k = 0; k < 4; ++k) if (sq == START_CORNER[k]) on_start = true;
+    }
+    if (edge_contact) violations.push_back(violation_code("edge_contact"));
+    if (own.any()) {
+        if (!corner_contact) violations.push_back(violation_code("no_corner_contact"));
+    } else if (!on_start) {
+        violations.push_back(violation_code("not_on_start_corner"));
+    }
+
+    // Next seat clockwise that still has a legal move
+    int next = -1;
+    {
+        GameState st = after.state;
+        int cand = st.next_player[X];
+        for (int step = 0; step < 4; ++step) {
+            bool has_move = false;
+            if (st.remaining_mask[cand] != 0) {
+                if (!st.own_cells[cand].any()) {
+                    for (int k = 0; k < 4 && !has_move; ++k) has_move = !st.occupied.get(START_CORNER[k]);
+                } else {
+                    std::vector<int> legal;
+                    g_mg->generate(st, cand, legal);
+                    has_move = !legal.empty();
+                }
+            }
+            if (has_move) { next = cand; break; }
+            cand = st.next_player[cand];
+        }
+    }
+
+    ss << "{\"status\":\"move\",\"player\":" << X
+       << ",\"pieceId\":" << piece_id
+       << ",\"pieceName\":\"" << (piece_id >= 0 ? PIECE_DEFS[piece_id].name : std::string("?")) << "\""
+       << ",\"cells\":[";
+    for (size_t i = 0; i < cells.size(); ++i) {
+        if (i) ss << ",";
+        ss << "[" << cells[i].first << "," << cells[i].second << "]";
+    }
+    ss << "],\"legal\":" << (violations.empty() ? "true" : "false") << ",\"violations\":[";
+    for (size_t i = 0; i < violations.size(); ++i) {
+        if (i) ss << ",";
+        write_coded(ss, violations[i]);
+    }
+    ss << "],\"nextPlayer\":" << next << "}";
     g_result_json = ss.str();
     return (int)g_result_json.size();
 }
