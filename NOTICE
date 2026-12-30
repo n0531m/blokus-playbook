@@ -1,0 +1,21 @@
+Blokus Playbook, Simulator & AR Coach
+Copyright 2026 n0531m
+
+This product is licensed under the Apache License, Version 2.0.
+See the LICENSE file for the full license text.
+
+-------------------------------------------------------------------------------
+Game Attribution & Trademark Notice
+-------------------------------------------------------------------------------
+
+Blokus® is a board game originally invented and designed by Bernard Tavitian
+and first published in 2000 by Sekkoïa (France). The Blokus® brand and game
+rights were subsequently acquired by Mattel, Inc. in 2009; Blokus® is a
+registered trademark of Mattel, Inc.
+
+This repository is an independent, unofficial open-source strategy guide,
+simulation engine, reinforcement-learning agent, and AR companion tool created
+for educational and recreational use. It is not affiliated with, endorsed by,
+sponsored by, or officially connected to Mattel, Inc., Sekkoïa, or Bernard
+Tavitian. All trademarks and registered trademarks belong to their respective
+owners.

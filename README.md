@@ -82,3 +82,9 @@ make telemetry
 | **Center Rush** | 14.0% | −17.5 | 17.7 | 1.0% | 0.8% |
 | **Aggressive Blocker** | 10.2% | −20.6 | 20.6 | 0.2% | 0.2% |
 | **Big-First** | 3.6% | −25.1 | 25.1 | 0.2% | 0.2% |
+
+## License & Attribution
+
+- **License:** This project is licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution details.
+- **Game Attribution:** **Blokus®** was originally invented by **Bernard Tavitian** and first published in 2000 by **Sekkoïa**, and is a registered trademark of **Mattel, Inc.** (which acquired the game in 2009). This repository is an independent, unofficial open-source project and is not affiliated with, endorsed by, or sponsored by Mattel, Inc., Sekkoïa, or Bernard Tavitian.
+
