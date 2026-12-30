@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build native binaries
+        run: make build
+
+      - name: Run automated regression suite
+        run: make test
+
+      - name: Verify embedded RL weights are in sync
+        run: |
+          python3 scripts/embed_weights.py
+          git diff --exit-code src/embedded_weights.hpp

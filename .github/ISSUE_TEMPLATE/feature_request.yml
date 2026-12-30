@@ -1,0 +1,46 @@
+name: Feature Request / Enhancement
+description: Propose a new feature, improvement, or documentation update with scope and acceptance criteria.
+title: "Enhancement: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This repository follows an issue-first workflow. Please define clear scope and acceptance criteria before implementation.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Mobile AR Coach PWA
+        - C++ Engine / Simulator
+        - RL / MCTS Agent
+        - WASM Build
+        - Playbook / Docs
+    validations:
+      required: true
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Motivation
+      description: Why is this change useful or what problem does it solve?
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Proposed Scope
+      description: High-level design or files/components expected to change.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria
+      description: Concrete checklist defining when this work is complete.
+      placeholder: |
+        - [ ] Feature implemented
+        - [ ] EN/JA strings and sw.js updated (if touching docs/)
+        - [ ] make test passes
+    validations:
+      required: true

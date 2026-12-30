@@ -1,10 +1,14 @@
 # Blokus Playbook, Simulator & Self-Play RL + MCTS Agent
 
+[![Live AR Coach PWA](https://img.shields.io/badge/Live%20AR%20Coach-GitHub%20Pages-2563eb?logo=githubpages&logoColor=white)](https://n0531m.github.io/blokus-playbook/)
+[![CI](https://github.com/n0531m/blokus-playbook/actions/workflows/ci.yml/badge.svg)](https://github.com/n0531m/blokus-playbook/actions/workflows/ci.yml)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 A simulation-backed **Blokus Strategy Playbook**, a fast C++20 bitboard engine, and a **4-player Self-Play Reinforcement Learning (PPO + 4-Player State-Value Critic) + PUCT MCTS** agent trained from scratch on CPU.
 
 ## Contents
 
-- **[docs/](docs/)** — **Mobile Browser AR Blokus Coach** (installable offline PWA published via GitHub Pages, bilingual **English / Japanese**):
+- **[docs/](docs/)** — **[Live AR Coach PWA](https://n0531m.github.io/blokus-playbook/)** (installable offline Mobile Browser AR Blokus Coach published via GitHub Pages, bilingual **English / Japanese**):
   - Rear-camera live viewfinder (`getUserMedia`) with **continuous ~9 Hz perspective- & rotation-invariant 4-corner Auto-Tracking** (`QuadTracker` + Otsu/convex-hull corner detection + one-tap Manual/Auto toggle), plus Photo Upload (with Auto-Snap) and Demo Board fallback.
   - Projective homography (`3×3` DLT), **CIE L\*a\*b\* 5-tap lighting calibration** (persisted in `localStorage`) + white-balanced HSV/Lab fallback, temporal frame stabilization, and a **5-color tap/drag paint brush** for instant cell correction.
   - Color selector (**Blue / Yellow / Red / Green**), **4-Player FFA & 2-Player Classic (2 colors)** mode, automatic rotated-board starting-corner canonicalization, and connected-component piece tracking.

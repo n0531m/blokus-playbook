@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Live AR Coach PWA
+    url: https://n0531m.github.io/blokus-playbook/
+    about: Open the installable offline Mobile Browser AR Blokus Coach (EN / JA).
+  - name: Blokus Strategy Playbook
+    url: https://github.com/n0531m/blokus-playbook/blob/main/PLAYBOOK.md
+    about: Read the simulation-backed strategy guide (English / Japanese).

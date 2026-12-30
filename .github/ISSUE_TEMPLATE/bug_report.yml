@@ -1,0 +1,60 @@
+name: Bug Report
+description: Report a defect in the AR Coach PWA, C++ engine, RL/MCTS agent, WASM build, or docs.
+title: "Bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please describe the issue clearly so we can reproduce and track it.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Mobile AR Coach PWA
+        - C++ Engine / Simulator
+        - RL / MCTS Agent
+        - WASM Build
+        - Playbook / Docs
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction Steps
+      description: Clear step-by-step instructions to reproduce the behavior.
+      placeholder: |
+        1. Open ...
+        2. Run / tap ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: Describe what you expected to happen and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment / Device Details
+      description: Browser & OS / phone model (for PWA) or compiler & OS (for C++/WASM).
+      placeholder: |
+        - OS / Device:
+        - Browser / Compiler:
+        - Language (EN/JA) & Mode (4P/2P):
+    validations:
+      required: false
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria (optional)
+      description: Criteria that confirm this bug is resolved.
+      placeholder: |
+        - [ ] Issue no longer reproduces
+        - [ ] make test passes
+    validations:
+      required: false
