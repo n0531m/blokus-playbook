@@ -26,7 +26,6 @@ namespace {
 bool g_initialized = false;
 RLModel g_model;
 MoveGen* g_mg = nullptr;
-std::mt19937_64 g_rng(20261230ULL);
 
 // Shared 20x20 grid buffer (0=empty, 1=Blue, 2=Yellow, 3=Red, 4=Green)
 uint8_t g_grid[NUM_CELLS];
@@ -100,32 +99,32 @@ struct InferredBoard {
     std::vector<CellRepair> repairs;
 };
 
-struct GridErrorSummary {
-    int num_anomalies = 0;
-    int anom_cells = 0;
-    int hand_mismatches = 0;
-    uint8_t anom_cell_flag[NUM_CELLS] = {};
+struct BoardComponent {
+    int player = 0;   // 0..3
+    int piece_id = -1; // -1 if unrecognized shape
+    std::vector<std::pair<int, int>> cells;
 };
 
-GridErrorSummary evaluate_grid_errors(const uint8_t grid[NUM_CELLS], int active_player, int override_rem_mask) {
-    GridErrorSummary res;
+// Shared 4-connected polyomino extractor used by both rule-constrained repair and board state parsing
+std::vector<BoardComponent> extract_board_components(const uint8_t grid[NUM_CELLS]) {
+    std::vector<BoardComponent> components;
     uint8_t visited[NUM_CELLS] = {};
-    uint32_t used[4] = {0, 0, 0, 0};
     const int odr[4] = {-1, 1, 0, 0};
     const int odc[4] = {0, 0, -1, 1};
 
     for (int sq = 0; sq < NUM_CELLS; ++sq) {
         uint8_t v = grid[sq];
         if (v < 1 || v > 4 || visited[sq]) continue;
-        int p = v - 1;
-        std::vector<std::pair<int, int>> comp;
+
+        BoardComponent bc;
+        bc.player = v - 1;
         std::vector<int> stack = {sq};
         visited[sq] = 1;
         while (!stack.empty()) {
             int cur = stack.back();
             stack.pop_back();
             int r = cur / N, c = cur % N;
-            comp.push_back({r, c});
+            bc.cells.push_back({r, c});
             for (int d = 0; d < 4; ++d) {
                 int nr = r + odr[d], nc = c + odc[d];
                 if (nr >= 0 && nr < N && nc >= 0 && nc < N) {
@@ -137,27 +136,43 @@ GridErrorSummary evaluate_grid_errors(const uint8_t grid[NUM_CELLS], int active_
                 }
             }
         }
-        auto it = g_shape_to_piece.find(canonical_key(comp));
+        auto it = g_shape_to_piece.find(canonical_key(bc.cells));
+        bc.piece_id = (it != g_shape_to_piece.end()) ? it->second : -1;
+        components.push_back(std::move(bc));
+    }
+    return components;
+}
+
+struct GridErrorSummary {
+    int num_anomalies = 0;
+    int anom_cells = 0;
+    int hand_mismatches = 0;
+    uint8_t anom_cell_flag[NUM_CELLS] = {};
+};
+
+GridErrorSummary evaluate_grid_errors(const uint8_t grid[NUM_CELLS], int active_player, int override_rem_mask) {
+    GridErrorSummary res;
+    uint32_t used[4] = {0, 0, 0, 0};
+    auto components = extract_board_components(grid);
+
+    for (const auto& bc : components) {
         bool is_bad = false;
-        if (it == g_shape_to_piece.end()) {
+        if (bc.piece_id < 0) {
+            is_bad = true;
+        } else if (used[bc.player] & (1U << bc.piece_id)) {
             is_bad = true;
         } else {
-            int pc = it->second;
-            if (used[p] & (1U << pc)) {
+            used[bc.player] |= (1U << bc.piece_id);
+            // Cross-check against scanned remaining hand if provided for active_player
+            if (override_rem_mask >= 0 && bc.player == active_player && ((override_rem_mask & (1 << bc.piece_id)) != 0)) {
+                res.hand_mismatches++;
                 is_bad = true;
-            } else {
-                used[p] |= (1U << pc);
-                // Cross-check against scanned remaining hand if provided for active_player
-                if (override_rem_mask >= 0 && p == active_player && ((override_rem_mask & (1 << pc)) != 0)) {
-                    res.hand_mismatches++;
-                    is_bad = true;
-                }
             }
         }
         if (is_bad) {
             res.num_anomalies++;
-            res.anom_cells += (int)comp.size();
-            for (auto [r, c] : comp) res.anom_cell_flag[r * N + c] = 1;
+            res.anom_cells += (int)bc.cells.size();
+            for (auto [r, c] : bc.cells) res.anom_cell_flag[r * N + c] = 1;
         }
     }
     return res;
@@ -330,44 +345,21 @@ InferredBoard parse_grid_to_state(const uint8_t grid[NUM_CELLS], bool two_player
         out.state.next_player[corner_owner[k]] = corner_owner[(k + 1) & 3];
     }
 
-    // 4-connected component flood fill to identify exact placed polyominoes per color
-    uint8_t visited[NUM_CELLS] = {};
-    for (int sq = 0; sq < NUM_CELLS; ++sq) {
-        uint8_t v = grid[sq];
-        if (v < 1 || v > 4 || visited[sq]) continue;
-        int p = v - 1;
-
-        std::vector<std::pair<int, int>> comp;
-        std::vector<int> stack = {sq};
-        visited[sq] = 1;
-        while (!stack.empty()) {
-            int cur = stack.back();
-            stack.pop_back();
-            int r = cur / N, c = cur % N;
-            comp.push_back({r, c});
-            for (int d = 0; d < 4; ++d) {
-                int nr = r + odr[d], nc = c + odc[d];
-                if (nr >= 0 && nr < N && nc >= 0 && nc < N) {
-                    int nsq = nr * N + nc;
-                    if (!visited[nsq] && grid[nsq] == v) {
-                        visited[nsq] = 1;
-                        stack.push_back(nsq);
-                    }
-                }
-            }
-        }
-
-        auto it = g_shape_to_piece.find(canonical_key(comp));
-        if (it != g_shape_to_piece.end()) {
-            int pc = it->second;
-            if (!(out.used_mask[p] & (1U << pc))) {
-                out.used_mask[p] |= (1U << pc);
-                out.state.turns_played[p]++;
+    // Identify placed polyominoes per color using the shared connected-component extractor
+    auto components = extract_board_components(grid);
+    for (auto& bc : components) {
+        if (bc.piece_id >= 0) {
+            if (!(out.used_mask[bc.player] & (1U << bc.piece_id))) {
+                out.used_mask[bc.player] |= (1U << bc.piece_id);
+                out.state.turns_played[bc.player]++;
             } else {
-                out.anomalies.push_back({p, comp, "Duplicate " + PIECE_DEFS[pc].name + " detected"});
+                out.anomalies.push_back({bc.player, std::move(bc.cells),
+                                         "Duplicate " + PIECE_DEFS[bc.piece_id].name + " detected"});
             }
         } else {
-            out.anomalies.push_back({p, comp, "Unrecognized " + std::to_string(comp.size()) + "-cell shape"});
+            size_t sz = bc.cells.size();
+            out.anomalies.push_back({bc.player, std::move(bc.cells),
+                                     "Unrecognized " + std::to_string(sz) + "-cell shape"});
         }
     }
 
@@ -603,101 +595,21 @@ WASM_EXPORT int analyze_board(int active_player, int mcts_sims, int override_rem
     TurnContext ctx = build_turn_context(st, active_player);
 
     if (!legal.empty()) {
-        std::vector<std::pair<double, int>> scored;
-        scored.reserve(legal.size());
-        double feat[ACTION_FEAT_DIM];
-        for (int pl_id : legal) {
-            extract_action_features(st, active_player, pl_id, ctx, feat);
-            double z = g_model.policy.forward_fast(feat) + two_player_logit_adjustment(st, active_player, pl_id, ctx);
-            scored.push_back({z, pl_id});
-        }
-        std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
-            return a.first > b.first;
-        });
+        MCTSAgent mcts(g_model, std::max(0, mcts_sims), 14, 1.35);
+        auto cands = mcts.score_candidates(st, active_player, legal, ctx);
 
-        size_t keep = std::min<size_t>(scored.size(), 14);
-        double max_z = scored[0].first / 1.15;
-        double sum_exp = 0.0;
-        std::vector<double> priors(keep);
-        for (size_t i = 0; i < keep; ++i) {
-            priors[i] = std::exp((scored[i].first / 1.15) - max_z);
-            sum_exp += priors[i];
-        }
-        for (size_t i = 0; i < keep; ++i) priors[i] /= sum_exp;
-
-        if (mcts_sims > 0 && keep > 1) {
-            MCTSAgent mcts(g_model, mcts_sims, 14, 1.35);
-            GameState st0 = st;
-            st0.current_player = active_player;
-
-            auto root = std::make_unique<MCTSNode>();
-            root->player_to_move = active_player;
-            root->expanded = true;
-            for (size_t i = 0; i < keep; ++i) {
-                auto ch = std::make_unique<MCTSNode>();
-                ch->move_id = scored[i].second;
-                ch->prior = priors[i];
-                root->children.push_back(std::move(ch));
-            }
-
-            std::vector<MCTSNode*> path;
-            path.reserve(64);
-            std::vector<int> sim_legal;
-            sim_legal.reserve(1024);
-
-            for (int s = 0; s < mcts_sims; ++s) {
-                GameState sim_st = st0;
-                MCTSNode* cur = root.get();
-                path.clear();
-                path.push_back(cur);
-
-                while (cur->expanded && !cur->is_terminal && !cur->children.empty()) {
-                    int act_p = cur->player_to_move;
-                    double sqrt_N = std::sqrt((double)std::max(1, cur->visits));
-                    MCTSNode* best_ch = nullptr;
-                    double best_ucb = -1e18;
-                    for (const auto& ch_ptr : cur->children) {
-                        MCTSNode* ch = ch_ptr.get();
-                        double q = (ch->visits > 0) ? (ch->value_sum[act_p] / ch->visits) : 0.0;
-                        double ucb = q + mcts.c_puct * ch->prior * sqrt_N / (1.0 + ch->visits);
-                        if (ucb > best_ucb) { best_ucb = ucb; best_ch = ch; }
-                    }
-                    if (!best_ch) break;
-                    sim_st.apply_move(act_p, best_ch->move_id);
-                    sim_st.current_player = sim_st.next_turn(act_p);
-                    cur = best_ch;
-                    path.push_back(cur);
-                }
-
-                std::array<double, 4> leaf_vals = cur->is_terminal
-                    ? sim_st.terminal_utilities()
-                    : mcts.expand_and_eval(cur, sim_st, *g_mg, sim_legal);
-
-                for (MCTSNode* n : path) {
-                    n->visits++;
-                    for (int k = 0; k < 4; ++k) n->value_sum[k] += leaf_vals[k];
-                }
-            }
-
-            std::sort(root->children.begin(), root->children.end(),
-                      [&](const std::unique_ptr<MCTSNode>& a, const std::unique_ptr<MCTSNode>& b) {
-                          if (a->visits != b->visits) return a->visits > b->visits;
-                          double qa = a->visits ? (a->value_sum[active_player] / a->visits) : -1e9;
-                          double qb = b->visits ? (b->value_sum[active_player] / b->visits) : -1e9;
-                          return qa > qb;
-                      });
-
-            size_t out_n = std::min<size_t>(3, root->children.size());
+        if (mcts_sims > 0 && cands.size() > 1) {
+            auto results = mcts.search_from_candidates(st, active_player, *g_mg, cands, nullptr, false);
+            size_t out_n = std::min<size_t>(3, results.size());
             for (size_t i = 0; i < out_n; ++i) {
-                const MCTSNode* ch = root->children[i].get();
-                double q = ch->visits ? (ch->value_sum[active_player] / ch->visits) : 0.0;
-                double conf = std::min(1.0, (double)ch->visits / std::max(1, mcts_sims));
-                top_moves.push_back({ch->move_id, q, ch->visits, conf});
+                const auto& r = results[i];
+                double conf = std::min(1.0, (double)r.visits / std::max(1, mcts_sims));
+                top_moves.push_back({r.move_id, r.q_value, r.visits, conf});
             }
         } else {
-            size_t out_n = std::min<size_t>(3, keep);
+            size_t out_n = std::min<size_t>(3, cands.size());
             for (size_t i = 0; i < out_n; ++i) {
-                top_moves.push_back({scored[i].second, scored[i].first, 0, priors[i]});
+                top_moves.push_back({cands[i].move_id, cands[i].logit, 0, cands[i].prior});
             }
         }
     }

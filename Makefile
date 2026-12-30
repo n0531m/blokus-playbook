@@ -2,7 +2,7 @@ CXX      := g++
 CXXFLAGS := -O3 -std=c++20 -pthread -Wall -Wextra
 BUILD    := build
 
-.PHONY: all build sim telemetry train-rl eval-rl wasm clean
+.PHONY: all build test sim telemetry train-rl eval-rl wasm clean
 
 all: build
 
@@ -25,9 +25,18 @@ $(BUILD)/piece_telemetry: src/piece_telemetry.cpp src/blokus_sim.cpp src/blokus_
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) src/piece_telemetry.cpp -o $@
 
-$(BUILD)/train_rl: src/train_rl.cpp src/rl_agent.hpp src/blokus_engine.hpp
+$(BUILD)/train_rl: src/train_rl.cpp src/rl_eval.hpp src/rl_agent.hpp src/blokus_engine.hpp
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) src/train_rl.cpp -o $@
+
+$(BUILD)/test_wasm_coach: tests/test_wasm_coach.cpp src/wasm_coach.cpp src/rl_agent.hpp src/blokus_engine.hpp src/embedded_weights.hpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) tests/test_wasm_coach.cpp src/wasm_coach.cpp -o $@
+
+test: $(BUILD)/blokus_sim $(BUILD)/test_wasm_coach
+	./$(BUILD)/blokus_sim --verify-only
+	./$(BUILD)/test_wasm_coach
+	node tests/test_vision.mjs
 
 sim: $(BUILD)/blokus_sim
 	./$(BUILD)/blokus_sim

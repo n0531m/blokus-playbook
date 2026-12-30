@@ -1,150 +1,91 @@
-import createBlokusCoach from '../wasm/blokus_coach.mjs';
+// Blokus AR Coach — lean orchestrator wiring camera/media, CV pipelines, WASM worker client, AR renderer, and dialogs
+import { getCoverRect, renderArFrame } from './ar_renderer.js';
+import { CoachClient } from './coach_client.js';
 import {
+  installDialogInvokerFallback,
+  loadSaved2P,
+  loadSavedCalibration,
+  renderPiecesDialogGrid,
+  renderSuggestionCard,
+  save2P,
+  saveCalibration,
+} from './dialogs.js';
+import {
+  DICT,
+  detectInitialLang,
+  saveLang,
+  translateAnomaly,
+} from './i18n.js';
+import {
+  MotionGate,
+  QuadTracker,
+  TemporalGridStabilizer,
   computeHomography,
+  detectBoardQuad,
   invert3x3,
   projectPoint,
   rgbToLab,
   sampleCellRgb,
   scanBoardDetailed,
-  detectBoardQuad,
-  QuadTracker,
-  MotionGate,
-  TemporalGridStabilizer,
-  renderSyntheticTabletop,
   scanSpreadPiecesFromImageData,
 } from './vision.js';
-import {
-  DICT,
-  detectInitialLang,
-  saveLang,
-  translateReason,
-  translateAnomaly,
-} from './i18n.js';
 
-// Offline-safe local fallback for declarative dialog Invoker Commands (no CDN required)
-if (!('commandForElement' in HTMLButtonElement.prototype)) {
-  document.addEventListener('click', (e) => {
-    const btn = e.target.closest('button[commandfor][command]');
-    if (!btn) return;
-    const target = document.getElementById(btn.getAttribute('commandfor'));
-    if (!target) return;
-    const cmd = btn.getAttribute('command');
-    if (cmd === 'show-modal' && typeof target.showModal === 'function') {
-      if (!target.open) target.showModal();
-    } else if (cmd === 'close' && typeof target.close === 'function') {
-      target.close();
-    }
-  });
-}
+installDialogInvokerFallback();
 
-const CALIB_STORAGE_KEY = 'blokus_ar_calib_v1';
-const MODE_STORAGE_KEY = 'blokus_ar_2p';
+// Grouped DOM references
+const dom = {
+  video: document.getElementById('camera-video'),
+  canvas: document.getElementById('ar-canvas'),
+  ctx: document.getElementById('ar-canvas').getContext('2d'),
+  previewCanvas: document.getElementById('piece-preview-canvas'),
+  previewCtx: document.getElementById('piece-preview-canvas').getContext('2d'),
 
-const COLORS = [
-  { id: 0, hex: '#2563eb', light: '#93c5fd', fill: 'rgba(37, 99, 235, 0.54)', arFill: 'rgba(37, 99, 235, 0.34)', arStroke: 'rgba(147, 197, 253, 0.88)' },
-  { id: 1, hex: '#eab308', light: '#fef08a', fill: 'rgba(234, 179, 8, 0.58)', arFill: 'rgba(234, 179, 8, 0.36)', arStroke: 'rgba(254, 240, 138, 0.92)' },
-  { id: 2, hex: '#dc2626', light: '#fca5a5', fill: 'rgba(220, 38, 38, 0.54)', arFill: 'rgba(220, 38, 38, 0.34)', arStroke: 'rgba(252, 165, 165, 0.88)' },
-  { id: 3, hex: '#16a34a', light: '#86efac', fill: 'rgba(22, 163, 74, 0.54)', arFill: 'rgba(22, 163, 74, 0.34)', arStroke: 'rgba(134, 239, 172, 0.88)' },
-];
+  statusBadge: document.getElementById('status-badge'),
+  stageToast: document.getElementById('stage-toast'),
+  editToolbar: document.getElementById('edit-toolbar'),
+  calibBanner: document.getElementById('calib-banner'),
+  calibSwatch: document.getElementById('calib-swatch'),
+  calibPrompt: document.getElementById('calib-prompt'),
+  trackPill: document.getElementById('track-pill'),
+  trackPillLabel: document.getElementById('track-pill-label'),
 
-// DOM elements
-const video = document.getElementById('camera-video');
-const canvas = document.getElementById('ar-canvas');
-const ctx = canvas.getContext('2d');
-const previewCanvas = document.getElementById('piece-preview-canvas');
-const previewCtx = previewCanvas.getContext('2d');
+  suggestionCard: document.getElementById('suggestion-card'),
+  moveTitleEl: document.getElementById('move-title'),
+  moveEngineTagEl: document.getElementById('move-engine-tag'),
+  moveReasonsEl: document.getElementById('move-reasons'),
+  moveStatsEl: document.getElementById('move-stats'),
 
-const statusBadge = document.getElementById('status-badge');
-const stageToast = document.getElementById('stage-toast');
-const editToolbar = document.getElementById('edit-toolbar');
-const calibBanner = document.getElementById('calib-banner');
-const calibSwatch = document.getElementById('calib-swatch');
-const calibPrompt = document.getElementById('calib-prompt');
-const trackPill = document.getElementById('track-pill');
-const trackPillLabel = document.getElementById('track-pill-label');
+  colorPickerEl: document.getElementById('color-picker'),
+  btnLang: document.getElementById('btn-lang'),
+  btnSettings: document.getElementById('btn-settings'),
+  btnCamera: document.getElementById('btn-camera'),
+  btnCameraLabel: document.getElementById('btn-camera-label'),
+  btnScan: document.getElementById('btn-scan'),
+  btnScanLabel: document.getElementById('btn-scan-label'),
+  btnEdit: document.getElementById('btn-edit'),
+  btnPiecesLabel: document.getElementById('btn-pieces-label'),
+  btnApplyMove: document.getElementById('btn-apply-move'),
+  photoInput: document.getElementById('photo-input'),
+  spreadPiecesInput: document.getElementById('spread-pieces-input'),
 
-const suggestionCard = document.getElementById('suggestion-card');
-const moveTitleEl = document.getElementById('move-title');
-const moveEngineTagEl = document.getElementById('move-engine-tag');
-const moveReasonsEl = document.getElementById('move-reasons');
-const moveStatsEl = document.getElementById('move-stats');
+  piecesDialog: document.getElementById('pieces-dialog'),
+  settingsDialog: document.getElementById('settings-dialog'),
+  piecesGridEl: document.getElementById('pieces-grid'),
+  piecesSubtitleEl: document.getElementById('pieces-subtitle'),
 
-const colorPickerEl = document.getElementById('color-picker');
-const btnLang = document.getElementById('btn-lang');
-const btnSettings = document.getElementById('btn-settings');
-const btnCamera = document.getElementById('btn-camera');
-const btnCameraLabel = document.getElementById('btn-camera-label');
-const btnScan = document.getElementById('btn-scan');
-const btnScanLabel = document.getElementById('btn-scan-label');
-const btnEdit = document.getElementById('btn-edit');
-const btnPiecesLabel = document.getElementById('btn-pieces-label');
-const btnApplyMove = document.getElementById('btn-apply-move');
-const photoInput = document.getElementById('photo-input');
-const spreadPiecesInput = document.getElementById('spread-pieces-input');
-
-const piecesDialog = document.getElementById('pieces-dialog');
-const settingsDialog = document.getElementById('settings-dialog');
-const piecesGridEl = document.getElementById('pieces-grid');
-const piecesSubtitleEl = document.getElementById('pieces-subtitle');
-
-const mode2pHintEl = document.getElementById('mode-2p-hint');
-const calibStatusEl = document.getElementById('calib-status');
-const aiModeSelect = document.getElementById('ai-mode-select');
-const satSlider = document.getElementById('sat-slider');
-const satValueEl = document.getElementById('sat-value');
-const chkAutoTrack = document.getElementById('chk-auto-track');
-const chkLiveScan = document.getElementById('chk-live-scan');
-const chkShowDots = document.getElementById('chk-show-dots');
+  mode2pHintEl: document.getElementById('mode-2p-hint'),
+  calibStatusEl: document.getElementById('calib-status'),
+  aiModeSelect: document.getElementById('ai-mode-select'),
+  satSlider: document.getElementById('sat-slider'),
+  satValueEl: document.getElementById('sat-value'),
+  chkAutoTrack: document.getElementById('chk-auto-track'),
+  chkLiveScan: document.getElementById('chk-live-scan'),
+  chkShowDots: document.getElementById('chk-show-dots'),
+};
 
 // Offscreen canvas for sampling video/photo pixels
 const sampleCanvas = document.createElement('canvas');
 const sampleCtx = sampleCanvas.getContext('2d', { willReadFrequently: true });
-
-// Engine backend (Web Worker preferred; main-thread fallback)
-let worker = null;
-let mainWasm = null;
-let mainGridPtr = 0;
-let mainProbsPtr = 0;
-let pieceCatalog = [];
-
-function loadSavedCalibration() {
-  try {
-    const raw = localStorage.getItem(CALIB_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed) && parsed.length === 5 && parsed.every((p) => Array.isArray(p) && p.length === 3)) {
-      return parsed;
-    }
-  } catch {
-    // Ignore storage errors
-  }
-  return null;
-}
-
-function saveCalibration(calib) {
-  try {
-    if (calib) localStorage.setItem(CALIB_STORAGE_KEY, JSON.stringify(calib));
-    else localStorage.removeItem(CALIB_STORAGE_KEY);
-  } catch {
-    // Ignore storage errors
-  }
-}
-
-function loadSaved2P() {
-  try {
-    return localStorage.getItem(MODE_STORAGE_KEY) === '1';
-  } catch {
-    return false;
-  }
-}
-
-function save2P(flag) {
-  try {
-    localStorage.setItem(MODE_STORAGE_KEY, flag ? '1' : '0');
-  } catch {
-    // Ignore storage errors
-  }
-}
 
 const state = {
   lang: detectInitialLang(),
@@ -198,11 +139,6 @@ const state = {
   lastScanTime: 0,
   lastTrackTime: 0,
   toastTimer: null,
-
-  // Async worker request tracking
-  latestRequestId: 0,
-  isAnalyzing: false,
-  engineReady: false,
 };
 
 function t() {
@@ -213,66 +149,47 @@ function colorName(id) {
   return t().colors[id] || DICT.en.colors[id];
 }
 
+// Centralized transient state reset so camera/photo/demo/clear transitions stay consistent
+function resetTransientState({
+  resetTracker = false,
+  clearProbs = false,
+  clearOverrides = false,
+  keepManualOverride = false,
+} = {}) {
+  state.motionHolding = false;
+  state.motionGate.reset();
+  state.stabilizer.reset();
+  if (resetTracker) {
+    state.quadTracker.reset();
+    if (!keepManualOverride) state.trackManualOverride = false;
+    state.trackStatus = state.trackManualOverride ? 'manual' : 'searching';
+  }
+  if (clearProbs) {
+    state.cellProbs = null;
+    state.cellConfidence = null;
+    state.repairedMap.clear();
+  }
+  if (clearOverrides) {
+    state.overrideMask = [-1, -1, -1, -1];
+  }
+}
+
 function showToast(msg, isWarn = false, ms = 3200) {
-  stageToast.textContent = msg;
-  stageToast.classList.toggle('is-warn', isWarn);
-  stageToast.hidden = false;
+  dom.stageToast.textContent = msg;
+  dom.stageToast.classList.toggle('is-warn', isWarn);
+  dom.stageToast.hidden = false;
   clearTimeout(state.toastTimer);
   if (ms > 0) {
-    state.toastTimer = setTimeout(() => { stageToast.hidden = true; }, ms);
+    state.toastTimer = setTimeout(() => { dom.stageToast.hidden = true; }, ms);
   }
 }
 
 function setStatus(statusKey, variant = '') {
   state.statusKey = statusKey;
   state.statusVariant = variant;
-  statusBadge.textContent = t()[statusKey] || statusKey;
-  statusBadge.classList.remove('is-live', 'is-frozen');
-  if (variant) statusBadge.classList.add(variant);
-}
-
-function syncDynamicLabels() {
-  const tr = t();
-  statusBadge.textContent = tr[state.statusKey] || state.statusKey;
-
-  if (state.sourceMode === 'camera') {
-    btnCameraLabel.textContent = tr.dockDemo;
-    btnScanLabel.textContent = state.isFrozen ? tr.dockResumeLive : tr.dockFreezeDeep;
-  } else if (state.sourceMode === 'photo') {
-    btnCameraLabel.textContent = tr.dockCamera;
-    btnScanLabel.textContent = tr.dockRescan;
-  } else {
-    btnCameraLabel.textContent = tr.dockCamera;
-    btnScanLabel.textContent = tr.dockSuggest;
-  }
-
-  // Calibration status text
-  calibStatusEl.textContent = state.calibration ? tr.calibStatusActive : tr.calibStatusDefault;
-
-  // 2P mode buttons & partner hint
-  document.querySelectorAll('.mode-opt').forEach((btn) => {
-    const sel = (btn.dataset.setMode === '2p') === state.twoPlayerMode;
-    btn.classList.toggle('is-selected', sel);
-    btn.setAttribute('aria-checked', sel ? 'true' : 'false');
-  });
-  if (state.twoPlayerMode) {
-    const partner = state.activePlayer ^ 2;
-    mode2pHintEl.textContent = tr.mode2pHint(colorName(state.activePlayer), colorName(partner));
-    mode2pHintEl.hidden = false;
-  } else {
-    mode2pHintEl.hidden = true;
-  }
-
-  // Brush aria-labels
-  const brushNames = [tr.brushErase, ...tr.colors];
-  document.querySelectorAll('.brush-btn').forEach((btn) => {
-    const b = Number(btn.dataset.brush);
-    btn.setAttribute('aria-label', brushNames[b]);
-  });
-  editToolbar.setAttribute('aria-label', tr.editBrushAria);
-
-  if (state.calibrating) updateCalibBanner();
-  syncTrackPill();
+  dom.statusBadge.textContent = t()[statusKey] || statusKey;
+  dom.statusBadge.classList.remove('is-live', 'is-frozen');
+  if (variant) dom.statusBadge.classList.add(variant);
 }
 
 function syncTrackPill() {
@@ -282,7 +199,7 @@ function syncTrackPill() {
     !state.editMode &&
     !state.calibrating
   );
-  trackPill.hidden = !show;
+  dom.trackPill.hidden = !show;
   if (!show) return;
 
   const tr = t();
@@ -290,18 +207,86 @@ function syncTrackPill() {
   const isMotion = !isManual && state.motionHolding;
   const isLocked = !isManual && !isMotion && (state.trackStatus === 'locked' || state.trackStatus === 'holding');
 
-  trackPill.classList.toggle('is-locked', isLocked);
-  trackPill.classList.toggle('is-manual', isManual);
-  trackPill.classList.toggle('is-motion', isMotion);
-  if (isManual) {
-    trackPillLabel.textContent = tr.trackManual;
-  } else if (isMotion) {
-    trackPillLabel.textContent = tr.trackMotion;
-  } else if (isLocked) {
-    trackPillLabel.textContent = tr.trackLocked;
+  dom.trackPill.classList.toggle('is-locked', isLocked);
+  dom.trackPill.classList.toggle('is-manual', isManual);
+  dom.trackPill.classList.toggle('is-motion', isMotion);
+  if (isManual) dom.trackPillLabel.textContent = tr.trackManual;
+  else if (isMotion) dom.trackPillLabel.textContent = tr.trackMotion;
+  else if (isLocked) dom.trackPillLabel.textContent = tr.trackLocked;
+  else dom.trackPillLabel.textContent = tr.trackSearching;
+}
+
+function syncDynamicLabels() {
+  const tr = t();
+  dom.statusBadge.textContent = tr[state.statusKey] || state.statusKey;
+
+  if (state.sourceMode === 'camera') {
+    dom.btnCameraLabel.textContent = tr.dockDemo;
+    dom.btnScanLabel.textContent = state.isFrozen ? tr.dockResumeLive : tr.dockFreezeDeep;
+  } else if (state.sourceMode === 'photo') {
+    dom.btnCameraLabel.textContent = tr.dockCamera;
+    dom.btnScanLabel.textContent = tr.dockRescan;
   } else {
-    trackPillLabel.textContent = tr.trackSearching;
+    dom.btnCameraLabel.textContent = tr.dockCamera;
+    dom.btnScanLabel.textContent = tr.dockSuggest;
   }
+
+  dom.calibStatusEl.textContent = state.calibration ? tr.calibStatusActive : tr.calibStatusDefault;
+
+  document.querySelectorAll('.mode-opt').forEach((btn) => {
+    const sel = (btn.dataset.setMode === '2p') === state.twoPlayerMode;
+    btn.classList.toggle('is-selected', sel);
+    btn.setAttribute('aria-checked', sel ? 'true' : 'false');
+  });
+  if (state.twoPlayerMode) {
+    const partner = state.activePlayer ^ 2;
+    dom.mode2pHintEl.textContent = tr.mode2pHint(colorName(state.activePlayer), colorName(partner));
+    dom.mode2pHintEl.hidden = false;
+  } else {
+    dom.mode2pHintEl.hidden = true;
+  }
+
+  const brushNames = [tr.brushErase, ...tr.colors];
+  document.querySelectorAll('.brush-btn').forEach((btn) => {
+    btn.setAttribute('aria-label', brushNames[Number(btn.dataset.brush)]);
+  });
+  dom.editToolbar.setAttribute('aria-label', tr.editBrushAria);
+
+  if (state.calibrating) updateCalibBanner();
+  syncTrackPill();
+}
+
+function updatePiecesBadge() {
+  if (!state.analysis) {
+    dom.btnPiecesLabel.textContent = t().dockPieces;
+    return;
+  }
+  const mask = state.analysis.remMasks[state.activePlayer];
+  let cnt = 0;
+  for (let i = 0; i < 21; i++) if (mask & (1 << i)) cnt++;
+  dom.btnPiecesLabel.textContent = `${cnt}/21`;
+}
+
+function updateSuggestionUI() {
+  renderSuggestionCard({ state, tr: t(), colorName, dom });
+}
+
+function renderPiecesModal() {
+  renderPiecesDialogGrid({
+    state,
+    pieceCatalog: coach.pieceCatalog,
+    tr: t(),
+    colorName,
+    dom,
+    onTogglePiece: (pieceId) => {
+      const base = state.overrideMask[state.activePlayer] >= 0
+        ? state.overrideMask[state.activePlayer]
+        : state.analysis.remMasks[state.activePlayer];
+      state.overrideMask[state.activePlayer] = base ^ (1 << pieceId);
+      requestAnalysis(true);
+      renderPiecesModal();
+    },
+  });
 }
 
 function applyLanguage(lang, persist = true) {
@@ -312,10 +297,10 @@ function applyLanguage(lang, persist = true) {
   document.documentElement.lang = state.lang;
   document.title = tr.pageTitle;
 
-  btnLang.textContent = tr.langToggleLabel;
-  btnLang.setAttribute('aria-label', tr.langToggleAria);
-  btnSettings.setAttribute('aria-label', tr.settingsAria);
-  colorPickerEl.setAttribute('aria-label', tr.colorPickerAria);
+  dom.btnLang.textContent = tr.langToggleLabel;
+  dom.btnLang.setAttribute('aria-label', tr.langToggleAria);
+  dom.btnSettings.setAttribute('aria-label', tr.settingsAria);
+  dom.colorPickerEl.setAttribute('aria-label', tr.colorPickerAria);
 
   document.querySelectorAll('.color-chip').forEach((btn) => {
     const id = Number(btn.dataset.color);
@@ -327,9 +312,7 @@ function applyLanguage(lang, persist = true) {
 
   document.querySelectorAll('[data-i18n]').forEach((el) => {
     const key = el.dataset.i18n;
-    if (typeof tr[key] === 'string') {
-      el.textContent = tr[key];
-    }
+    if (typeof tr[key] === 'string') el.textContent = tr[key];
   });
 
   document.querySelectorAll('.lang-opt').forEach((btn) => {
@@ -341,7 +324,7 @@ function applyLanguage(lang, persist = true) {
   syncDynamicLabels();
   updatePiecesBadge();
   if (state.analysis) updateSuggestionUI();
-  if (piecesDialog.open) renderPiecesModal();
+  if (dom.piecesDialog.open) renderPiecesModal();
 }
 
 function makeDefaultQuad(w, h) {
@@ -362,14 +345,14 @@ function makeDefaultQuad(w, h) {
 
 // Track previous stage size explicitly so quad rescales reliably on URL-bar hide/show & rotation
 function resizeCanvas() {
-  const rect = canvas.parentElement.getBoundingClientRect();
+  const rect = dom.canvas.parentElement.getBoundingClientRect();
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const oldW = state.stageW;
   const oldH = state.stageH;
 
-  canvas.width = Math.max(1, Math.round(rect.width * dpr));
-  canvas.height = Math.max(1, Math.round(rect.height * dpr));
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  dom.canvas.width = Math.max(1, Math.round(rect.width * dpr));
+  dom.canvas.height = Math.max(1, Math.round(rect.height * dpr));
+  dom.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
   if (!state.quad) {
     state.quad = makeDefaultQuad(rect.width, rect.height);
@@ -386,24 +369,6 @@ function resizeCanvas() {
   state.stageH = rect.height;
 }
 
-function getCoverRect(srcW, srcH, dstW, dstH) {
-  const srcRatio = srcW / srcH;
-  const dstRatio = dstW / dstH;
-  let drawW, drawH, ox, oy;
-  if (srcRatio > dstRatio) {
-    drawH = dstH;
-    drawW = dstH * srcRatio;
-    ox = (dstW - drawW) * 0.5;
-    oy = 0;
-  } else {
-    drawW = dstW;
-    drawH = dstW / srcRatio;
-    ox = 0;
-    oy = (dstH - drawH) * 0.5;
-  }
-  return { ox, oy, drawW, drawH };
-}
-
 function getActiveMediaInfo() {
   let srcEl = null;
   let srcW = 0, srcH = 0;
@@ -412,10 +377,10 @@ function getActiveMediaInfo() {
       srcEl = state.frozenCanvas;
       srcW = srcEl.width;
       srcH = srcEl.height;
-    } else if (video.readyState >= 2 && video.videoWidth > 0) {
-      srcEl = video;
-      srcW = video.videoWidth;
-      srcH = video.videoHeight;
+    } else if (dom.video.readyState >= 2 && dom.video.videoWidth > 0) {
+      srcEl = dom.video;
+      srcW = dom.video.videoWidth;
+      srcH = dom.video.videoHeight;
     }
   } else if (state.sourceMode === 'photo' && state.photoImage) {
     srcEl = state.photoImage;
@@ -438,13 +403,13 @@ function drawMediaToSampleCanvas(maxDim = 640) {
   }
   sampleCtx.drawImage(info.srcEl, 0, 0, sw, sh);
   const imgData = sampleCtx.getImageData(0, 0, sw, sh);
-  const cover = getCoverRect(info.srcW, info.srcH, state.stageW || canvas.clientWidth, state.stageH || canvas.clientHeight);
+  const cover = getCoverRect(info.srcW, info.srcH, state.stageW || dom.canvas.clientWidth, state.stageH || dom.canvas.clientHeight);
   return { imgData, sw, sh, cover };
 }
 
 function imageQuadToStage(imgQuad, sw, sh, cover) {
-  const stageW = state.stageW || canvas.clientWidth;
-  const stageH = state.stageH || canvas.clientHeight;
+  const stageW = state.stageW || dom.canvas.clientWidth;
+  const stageH = state.stageH || dom.canvas.clientHeight;
   return imgQuad.map((pt) => ({
     x: Math.max(8, Math.min(stageW - 8, cover.ox + (pt.x / sw) * cover.drawW)),
     y: Math.max(8, Math.min(stageH - 8, cover.oy + (pt.y / sh) * cover.drawH)),
@@ -464,8 +429,6 @@ function scanActiveMediaFrame(stabilize = false) {
   const H = computeHomography(imgQuad);
   if (!H) return false;
 
-  // During live continuous camera scanning, pause board color updates while a hand crosses the board
-  // (the AR overlay itself keeps smoothly following the camera quad at 60fps!)
   if (stabilize) {
     const motion = state.motionGate.check(imgData, H);
     if (!motion.stable) {
@@ -496,15 +459,13 @@ function updateLiveAutoTrack() {
   const sampled = drawMediaToSampleCanvas(320);
   if (!sampled) return;
   const { imgData, sw, sh, cover } = sampled;
-  const stageW = state.stageW || canvas.clientWidth;
+  const stageW = state.stageW || dom.canvas.clientWidth;
 
   const detected = detectBoardQuad(imgData);
   const stageDetected = detected ? imageQuadToStage(detected, sw, sh, cover) : null;
   const res = state.quadTracker.update(stageDetected, state.quad, stageW);
 
-  if (res.quad) {
-    state.quad = res.quad;
-  }
+  if (res.quad) state.quad = res.quad;
   if (res.movedPx > 14) {
     state.stabilizer.reset();
     state.motionGate.reset();
@@ -531,176 +492,67 @@ function autoSnapBoardQuad(silentIfFail = false) {
   }
 
   state.quad = imageQuadToStage(detected, sw, sh, cover);
-  state.trackManualOverride = false;
-  state.quadTracker.reset();
+  resetTransientState({ resetTracker: true });
   state.quadTracker.locked = true;
   state.quadTracker.consecutiveLocks = 2;
   state.trackStatus = 'locked';
-  state.motionGate.reset();
   syncTrackPill();
-  state.stabilizer.reset();
   if (scanActiveMediaFrame(false)) requestAnalysis(true);
   showToast(t().toastAutoSnapped, false, 2800);
   return true;
 }
 
-// Dispatch analysis to Web Worker (non-blocking) or main-thread fallback
+const coach = new CoachClient({
+  onReady: () => {
+    switchToDemoMode();
+    showToast(t().toastInit, false, 4500);
+  },
+  onDemo: (grid) => {
+    state.grid = grid;
+    requestAnalysis(true);
+  },
+  onResult: (_reqId, data) => {
+    state.analysis = data;
+    state.selectedRank = 0;
+
+    state.repairedMap.clear();
+    if (data.repairs && data.repairs.length > 0) {
+      for (const rp of data.repairs) {
+        state.repairedMap.set(rp.r * 20 + rp.c, rp.to);
+      }
+      if (data.mctsSims > 0 && !state.editMode && !state.calibrating) {
+        showToast(t().toastRepaired(data.repairs.length), false, 3000);
+      }
+    }
+
+    updateSuggestionUI();
+    updatePiecesBadge();
+
+    if (data.anomalies && data.anomalies.length > 0 && !state.editMode && !state.calibrating) {
+      const msg = translateAnomaly(data.anomalies[0].reason, state.lang);
+      showToast(t().toastAnomaly(msg), true, 3800);
+    }
+  },
+  onError: (message) => {
+    setStatus('statusError');
+    showToast(t().toastWasmError(message), true, 0);
+  },
+});
+
 function requestAnalysis(useDeepSearch = true) {
-  if (!state.engineReady) return;
+  if (!coach.ready) return;
   const sims = useDeepSearch ? state.mctsSims : 0;
-  const ovMask = state.overrideMask[state.activePlayer];
-  const reqId = ++state.latestRequestId;
-
   if (useDeepSearch && sims > 0) {
-    moveEngineTagEl.textContent = t().thinkingTag;
+    dom.moveEngineTagEl.textContent = t().thinkingTag;
   }
-
-  if (worker) {
-    state.isAnalyzing = true;
-    const gridCopy = new Uint8Array(state.grid);
-    const probsCopy = state.cellProbs ? new Uint8Array(state.cellProbs) : null;
-    const transfers = probsCopy ? [gridCopy.buffer, probsCopy.buffer] : [gridCopy.buffer];
-    worker.postMessage(
-      {
-        type: 'analyze',
-        requestId: reqId,
-        grid: gridCopy,
-        probs: probsCopy,
-        activePlayer: state.activePlayer,
-        mctsSims: sims,
-        overrideMask: ovMask,
-        startCorner: -1,
-        twoPlayerMode: state.twoPlayerMode,
-      },
-      transfers,
-    );
-    return;
-  }
-
-  // Main-thread fallback
-  if (!mainWasm) return;
-  mainWasm.HEAPU8.set(state.grid, mainGridPtr);
-  if (state.cellProbs && state.cellProbs.length === 2000) {
-    mainWasm.HEAPU8.set(state.cellProbs, mainProbsPtr);
-  } else {
-    mainWasm.HEAPU8.fill(0, mainProbsPtr, mainProbsPtr + 2000);
-  }
-  const t0 = performance.now();
-  mainWasm._analyze_board(state.activePlayer, sims, ovMask, -1, state.twoPlayerMode ? 1 : 0);
-  const elapsed = Math.round(performance.now() - t0);
-  const data = JSON.parse(mainWasm.UTF8ToString(mainWasm._get_result_ptr()));
-  data.elapsedMs = elapsed;
-  handleAnalysisResult(reqId, data);
-}
-
-function handleAnalysisResult(reqId, data) {
-  if (reqId !== state.latestRequestId) return;
-  state.isAnalyzing = false;
-  state.analysis = data;
-  state.selectedRank = 0;
-
-  state.repairedMap.clear();
-  if (data.repairs && data.repairs.length > 0) {
-    for (const rp of data.repairs) {
-      state.repairedMap.set(rp.r * 20 + rp.c, rp.to);
-    }
-    if (data.mctsSims > 0 && !state.editMode && !state.calibrating) {
-      showToast(t().toastRepaired(data.repairs.length), false, 3000);
-    }
-  }
-
-  updateSuggestionUI();
-  updatePiecesBadge();
-
-  if (data.anomalies && data.anomalies.length > 0 && !state.editMode && !state.calibrating) {
-    const first = data.anomalies[0];
-    const msg = translateAnomaly(first.reason, state.lang);
-    showToast(t().toastAnomaly(msg), true, 3800);
-  }
-}
-
-function updatePiecesBadge() {
-  if (!state.analysis) {
-    btnPiecesLabel.textContent = t().dockPieces;
-    return;
-  }
-  const mask = state.analysis.remMasks[state.activePlayer];
-  let cnt = 0;
-  for (let i = 0; i < 21; i++) if (mask & (1 << i)) cnt++;
-  btnPiecesLabel.textContent = `${cnt}/21`;
-}
-
-function drawPieceMini(targetCtx, w, h, cells, colorHex) {
-  targetCtx.clearRect(0, 0, w, h);
-  if (!cells || cells.length === 0) return;
-  let minR = 99, maxR = -1, minC = 99, maxC = -1;
-  for (const [r, c] of cells) {
-    if (r < minR) minR = r;
-    if (r > maxR) maxR = r;
-    if (c < minC) minC = c;
-    if (c > maxC) maxC = c;
-  }
-  const rows = maxR - minR + 1;
-  const cols = maxC - minC + 1;
-  const pad = 6;
-  const cellSize = Math.min((w - pad * 2) / Math.max(rows, cols), 12);
-  const ox = (w - cols * cellSize) * 0.5;
-  const oy = (h - rows * cellSize) * 0.5;
-
-  targetCtx.fillStyle = colorHex;
-  targetCtx.strokeStyle = 'rgba(255,255,255,0.45)';
-  targetCtx.lineWidth = 1;
-  for (const [r, c] of cells) {
-    const x = ox + (c - minC) * cellSize;
-    const y = oy + (r - minR) * cellSize;
-    targetCtx.fillRect(x + 0.5, y + 0.5, cellSize - 1, cellSize - 1);
-    targetCtx.strokeRect(x + 0.5, y + 0.5, cellSize - 1, cellSize - 1);
-  }
-}
-
-function updateSuggestionUI() {
-  const tr = t();
-  const data = state.analysis;
-  const color = COLORS[state.activePlayer];
-  const cname = colorName(state.activePlayer);
-
-  if (!data || !data.moves || data.moves.length === 0) {
-    suggestionCard.hidden = false;
-    moveTitleEl.textContent = tr.noLegalTitle(cname);
-    moveEngineTagEl.textContent = 'WASM';
-    moveReasonsEl.textContent = tr.noLegalHint;
-    moveStatsEl.textContent = tr.noLegalStats;
-    btnApplyMove.hidden = true;
-    previewCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
-    document.querySelectorAll('.rank-tab').forEach((btn, i) => {
-      btn.disabled = true;
-      btn.textContent = tr.rankTab(i + 1, '');
-    });
-    return;
-  }
-
-  suggestionCard.hidden = false;
-  btnApplyMove.hidden = false;
-  const idx = Math.min(state.selectedRank, data.moves.length - 1);
-  const mv = data.moves[idx];
-
-  moveTitleEl.textContent = tr.moveTitle(mv.pieceName, mv.size);
-  moveEngineTagEl.textContent = data.mctsSims > 0
-    ? tr.engineMcts(data.mctsSims, data.elapsedMs)
-    : tr.engineMlp(data.elapsedMs);
-
-  const translatedReasons = mv.reasons.map((r) => translateReason(r, state.lang));
-  moveReasonsEl.textContent = translatedReasons.join(' · ');
-  moveStatsEl.textContent = tr.moveStats(data.legalCount, data.remSquares[state.activePlayer]);
-
-  drawPieceMini(previewCtx, previewCanvas.width, previewCanvas.height, mv.cells, color.hex);
-
-  document.querySelectorAll('.rank-tab').forEach((btn, i) => {
-    const avail = i < data.moves.length;
-    btn.disabled = !avail;
-    btn.classList.toggle('is-active', i === idx);
-    btn.setAttribute('aria-selected', i === idx ? 'true' : 'false');
-    btn.textContent = tr.rankTab(i + 1, avail ? data.moves[i].pieceName : '');
+  coach.analyze({
+    grid: state.grid,
+    probs: state.cellProbs,
+    activePlayer: state.activePlayer,
+    mctsSims: sims,
+    overrideMask: state.overrideMask[state.activePlayer],
+    startCorner: -1,
+    twoPlayerMode: state.twoPlayerMode,
   });
 }
 
@@ -717,9 +569,9 @@ function setBrushColor(brushVal) {
 function setEditMode(enabled) {
   if (enabled && state.calibrating) stopCalibration(false);
   state.editMode = enabled;
-  editToolbar.hidden = !enabled;
-  btnEdit.classList.toggle('is-active', enabled);
-  btnEdit.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+  dom.editToolbar.hidden = !enabled;
+  dom.btnEdit.classList.toggle('is-active', enabled);
+  dom.btnEdit.setAttribute('aria-pressed', enabled ? 'true' : 'false');
   if (enabled) {
     setBrushColor(state.activePlayer + 1);
     if (state.sourceMode === 'camera' && !state.isFrozen) freezeCameraFrame();
@@ -735,8 +587,8 @@ function updateCalibBanner() {
   const tr = t();
   const names = [tr.emptyName, ...tr.colors];
   const swatchClasses = ['swatch-erase', 'swatch-blue', 'swatch-yellow', 'swatch-red', 'swatch-green'];
-  calibSwatch.className = `swatch ${swatchClasses[state.calibStep]}`;
-  calibPrompt.textContent = tr.calibStepPrompt(state.calibStep + 1, 5, names[state.calibStep]);
+  dom.calibSwatch.className = `swatch ${swatchClasses[state.calibStep]}`;
+  dom.calibPrompt.textContent = tr.calibStepPrompt(state.calibStep + 1, 5, names[state.calibStep]);
 }
 
 function startCalibration() {
@@ -749,23 +601,21 @@ function startCalibration() {
   state.calibrating = true;
   state.calibStep = 0;
   state.calibDraft = [null, null, null, null, null];
-  calibBanner.hidden = false;
+  dom.calibBanner.hidden = false;
   updateCalibBanner();
   syncTrackPill();
 }
 
 function stopCalibration(saveResult) {
   state.calibrating = false;
-  calibBanner.hidden = true;
+  dom.calibBanner.hidden = true;
   if (saveResult) {
-    // Only persist if all 5 prototypes captured; otherwise fall back to existing or default
     if (state.calibDraft.every((x) => Array.isArray(x))) {
       state.calibration = state.calibDraft;
       saveCalibration(state.calibration);
       if (scanActiveMediaFrame(false)) requestAnalysis(true);
       showToast(t().toastCalibSaved, false, 3000);
     } else if (state.calibDraft[0] && state.calibDraft.filter(Boolean).length >= 3) {
-      // Fill skipped steps with canonical Blokus Lab defaults
       const defaults = [
         [92, 0, 0],
         [45, 10, -52],
@@ -780,6 +630,14 @@ function stopCalibration(saveResult) {
     }
   }
   syncDynamicLabels();
+}
+
+function stopCamera() {
+  if (state.cameraStream) {
+    for (const track of state.cameraStream.getTracks()) track.stop();
+    state.cameraStream = null;
+  }
+  dom.video.srcObject = null;
 }
 
 async function startCamera() {
@@ -798,18 +656,12 @@ async function startCamera() {
       audio: false,
     });
     state.cameraStream = stream;
-    video.srcObject = stream;
-    await video.play();
+    dom.video.srcObject = stream;
+    await dom.video.play();
     state.sourceMode = 'camera';
     state.isFrozen = false;
     state.frozenCanvas = null;
-    state.trackManualOverride = false;
-    state.trackStatus = 'searching';
-    state.motionHolding = false;
-    state.quadTracker.reset();
-    state.motionGate.reset();
-    state.stabilizer.reset();
-    state.repairedMap.clear();
+    resetTransientState({ resetTracker: true, clearProbs: true });
     setStatus('statusLive', 'is-live');
     syncDynamicLabels();
     showToast(t().toastCameraHint, false, 4500);
@@ -818,20 +670,12 @@ async function startCamera() {
   }
 }
 
-function stopCamera() {
-  if (state.cameraStream) {
-    for (const track of state.cameraStream.getTracks()) track.stop();
-    state.cameraStream = null;
-  }
-  video.srcObject = null;
-}
-
 function freezeCameraFrame() {
-  if (state.sourceMode !== 'camera' || video.readyState < 2) return;
+  if (state.sourceMode !== 'camera' || dom.video.readyState < 2) return;
   const fc = document.createElement('canvas');
-  fc.width = video.videoWidth;
-  fc.height = video.videoHeight;
-  fc.getContext('2d').drawImage(video, 0, 0);
+  fc.width = dom.video.videoWidth;
+  fc.height = dom.video.videoHeight;
+  fc.getContext('2d').drawImage(dom.video, 0, 0);
   state.frozenCanvas = fc;
   state.isFrozen = true;
   state.motionHolding = false;
@@ -845,11 +689,7 @@ function freezeCameraFrame() {
 function resumeLiveCamera() {
   state.isFrozen = false;
   state.frozenCanvas = null;
-  state.motionHolding = false;
-  state.quadTracker.reset();
-  state.motionGate.reset();
-  state.trackStatus = state.trackManualOverride ? 'manual' : 'searching';
-  state.stabilizer.reset();
+  resetTransientState({ resetTracker: true, keepManualOverride: true });
   setStatus('statusLive', 'is-live');
   syncDynamicLabels();
 }
@@ -860,42 +700,22 @@ function switchToDemoMode() {
   state.sourceMode = 'demo';
   state.isFrozen = false;
   state.frozenCanvas = null;
-  state.motionHolding = false;
-  state.cellProbs = null;
-  state.cellConfidence = null;
-  state.repairedMap.clear();
-  state.overrideMask = [-1, -1, -1, -1];
+  resetTransientState({ resetTracker: true, clearProbs: true, clearOverrides: true });
   setStatus('statusDemo');
   syncDynamicLabels();
-
-  if (worker) {
-    worker.postMessage({ type: 'load_demo', requestId: state.latestRequestId });
-  } else if (mainWasm) {
-    mainWasm._load_demo_board();
-    state.grid = new Uint8Array(mainWasm.HEAPU8.subarray(mainGridPtr, mainGridPtr + 400));
-    requestAnalysis(true);
-  }
+  coach.loadDemo();
 }
 
-// Render the full AR frame (60fps non-blocking)
+// 60fps main animation + throttled live auto-track & scan loop
 function renderLoop(ts) {
   requestAnimationFrame(renderLoop);
   if (document.hidden) return;
 
-  const w = state.stageW || canvas.clientWidth;
-  const h = state.stageH || canvas.clientHeight;
+  const w = state.stageW || dom.canvas.clientWidth;
+  const h = state.stageH || dom.canvas.clientHeight;
   if (w === 0 || h === 0 || !state.quad) return;
 
-  ctx.clearRect(0, 0, w, h);
-
   if (state.sourceMode === 'camera') {
-    const srcEl = (state.isFrozen && state.frozenCanvas) ? state.frozenCanvas : video;
-    const sw = (state.isFrozen && state.frozenCanvas) ? srcEl.width : video.videoWidth;
-    const sh = (state.isFrozen && state.frozenCanvas) ? srcEl.height : video.videoHeight;
-    if (sw > 0 && sh > 0) {
-      const cover = getCoverRect(sw, sh, w, h);
-      ctx.drawImage(srcEl, cover.ox, cover.oy, cover.drawW, cover.drawH);
-    }
     const liveActive = !state.isFrozen && !state.editMode && !state.calibrating && state.draggingCorner === -1;
 
     // Continuous ~9Hz auto-adjustment of all 4 corners as the user moves/tilts the phone
@@ -905,284 +725,20 @@ function renderLoop(ts) {
     }
 
     // Coalesce live scans: never queue a new analyze while worker is busy
-    if (liveActive && state.liveScanEnabled && !state.isAnalyzing && state.engineReady) {
-      if (ts - state.lastScanTime > 260) {
-        state.lastScanTime = ts;
-        if (scanActiveMediaFrame(true)) {
-          requestAnalysis(false);
-        }
-      }
-    }
-  } else if (state.sourceMode === 'photo' && state.photoImage) {
-    const img = state.photoImage;
-    const cover = getCoverRect(img.naturalWidth, img.naturalHeight, w, h);
-    ctx.drawImage(img, cover.ox, cover.oy, cover.drawW, cover.drawH);
-  } else {
-    renderSyntheticTabletop(ctx, w, h, state.grid, state.quad);
-  }
-
-  const H = computeHomography(state.quad);
-  if (!H) return;
-
-  // Dim outside the board quad slightly
-  ctx.save();
-  ctx.fillStyle = 'rgba(8, 10, 14, 0.36)';
-  ctx.beginPath();
-  ctx.rect(0, 0, w, h);
-  ctx.moveTo(state.quad[0].x, state.quad[0].y);
-  ctx.lineTo(state.quad[3].x, state.quad[3].y);
-  ctx.lineTo(state.quad[2].x, state.quad[2].y);
-  ctx.lineTo(state.quad[1].x, state.quad[1].y);
-  ctx.closePath();
-  ctx.fill('evenodd');
-  ctx.restore();
-
-  // Outer AR quad frame + 20x20 grid
-  const isLiveAuto = (
-    state.sourceMode === 'camera' && !state.isFrozen && !state.editMode &&
-    !state.calibrating && state.autoTrackQuad && !state.trackManualOverride
-  );
-  const isAutoLocked = isLiveAuto && (state.trackStatus === 'locked' || state.trackStatus === 'holding');
-
-  ctx.save();
-  if (state.editMode) {
-    ctx.strokeStyle = '#fde047';
-    ctx.lineWidth = 2.2;
-  } else if (state.calibrating) {
-    ctx.strokeStyle = '#60a5fa';
-    ctx.lineWidth = 2.2;
-  } else if (isAutoLocked) {
-    ctx.strokeStyle = 'rgba(74, 222, 128, 0.88)';
-    ctx.lineWidth = 2.2;
-  } else if (isLiveAuto) {
-    ctx.strokeStyle = 'rgba(96, 165, 250, 0.82)';
-    ctx.lineWidth = 1.8;
-    ctx.setLineDash([7, 5]);
-  } else {
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
-    ctx.lineWidth = 1.5;
-  }
-  ctx.beginPath();
-  ctx.moveTo(state.quad[0].x, state.quad[0].y);
-  for (let i = 1; i < 4; i++) ctx.lineTo(state.quad[i].x, state.quad[i].y);
-  ctx.closePath();
-  ctx.stroke();
-  ctx.setLineDash([]);
-
-  for (let i = 1; i < 20; i++) {
-    const p = i / 20;
-    const major = (i % 5 === 0);
-    ctx.strokeStyle = major ? 'rgba(255,255,255,0.28)' : 'rgba(255,255,255,0.12)';
-    ctx.lineWidth = major ? 1 : 0.6;
-
-    const a = projectPoint(H, p, 0), b = projectPoint(H, p, 1);
-    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
-
-    const c = projectPoint(H, 0, p), d = projectPoint(H, 1, p);
-    ctx.beginPath(); ctx.moveTo(c.x, c.y); ctx.lineTo(d.x, d.y); ctx.stroke();
-  }
-  ctx.restore();
-
-  // Perspective-tracked AR overlay of detected pieces following live camera homography H
-  if (state.showCellDots && (state.sourceMode !== 'demo' || state.editMode)) {
-    const isCameraOrPhoto = state.sourceMode !== 'demo';
-    const pad = 0.08;
-    ctx.save();
-    for (let r = 0; r < 20; r++) {
-      for (let c = 0; c < 20; c++) {
-        const sq = r * 20 + c;
-        const wasRepaired = isCameraOrPhoto && state.repairedMap.has(sq);
-        const v = wasRepaired ? state.repairedMap.get(sq) : state.grid[sq];
-        if (v < 1 || v > 4) continue;
-        const col = COLORS[v - 1];
-
-        if (isCameraOrPhoto) {
-          const p0 = projectPoint(H, (c + pad) / 20, (r + pad) / 20);
-          const p1 = projectPoint(H, (c + 1 - pad) / 20, (r + pad) / 20);
-          const p2 = projectPoint(H, (c + 1 - pad) / 20, (r + 1 - pad) / 20);
-          const p3 = projectPoint(H, (c + pad) / 20, (r + 1 - pad) / 20);
-          ctx.beginPath();
-          ctx.moveTo(p0.x, p0.y);
-          ctx.lineTo(p1.x, p1.y);
-          ctx.lineTo(p2.x, p2.y);
-          ctx.lineTo(p3.x, p3.y);
-          ctx.closePath();
-          ctx.fillStyle = col.arFill;
-          ctx.fill();
-          ctx.strokeStyle = wasRepaired ? '#38bdf8' : col.arStroke;
-          ctx.lineWidth = wasRepaired ? 1.8 : 1.25;
-          ctx.stroke();
-
-          if (state.editMode || wasRepaired) {
-            const center = projectPoint(H, (c + 0.5) / 20, (r + 0.5) / 20);
-            ctx.beginPath();
-            ctx.arc(center.x, center.y, state.editMode ? 3.6 : 2.6, 0, Math.PI * 2);
-            ctx.fillStyle = wasRepaired ? '#38bdf8' : col.hex;
-            ctx.fill();
-          }
-        } else {
-          const center = projectPoint(H, (c + 0.5) / 20, (r + 0.5) / 20);
-          ctx.beginPath();
-          ctx.arc(center.x, center.y, 4.2, 0, Math.PI * 2);
-          ctx.fillStyle = col.hex;
-          ctx.fill();
-          ctx.strokeStyle = 'rgba(255,255,255,0.85)';
-          ctx.lineWidth = 1;
-          ctx.stroke();
-        }
-      }
-    }
-    ctx.restore();
-  }
-
-  // Subtle amber highlight on low-confidence/glared camera cells so user sees ambiguous squares immediately
-  if (state.sourceMode !== 'demo' && state.cellConfidence && !state.calibrating) {
-    const ambPulse = 0.45 + 0.35 * Math.sin(ts * 0.005);
-    ctx.save();
-    ctx.strokeStyle = `rgba(251, 191, 36, ${ambPulse.toFixed(2)})`;
-    ctx.lineWidth = 1.6;
-    ctx.setLineDash([3, 3]);
-    for (let sq = 0; sq < 400; sq++) {
-      if (state.cellConfidence[sq] >= 0.62 || state.repairedMap.has(sq)) continue;
-      const r = (sq / 20) | 0;
-      const c = sq % 20;
-      const p0 = projectPoint(H, (c + 0.1) / 20, (r + 0.1) / 20);
-      const p1 = projectPoint(H, (c + 0.9) / 20, (r + 0.1) / 20);
-      const p2 = projectPoint(H, (c + 0.9) / 20, (r + 0.9) / 20);
-      const p3 = projectPoint(H, (c + 0.1) / 20, (r + 0.9) / 20);
-      ctx.beginPath();
-      ctx.moveTo(p0.x, p0.y); ctx.lineTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.lineTo(p3.x, p3.y);
-      ctx.closePath();
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-
-  // Shape anomalies flagged by WASM
-  if (state.analysis && state.analysis.anomalies && state.analysis.anomalies.length > 0 && !state.calibrating) {
-    ctx.save();
-    ctx.strokeStyle = '#facc15';
-    ctx.lineWidth = 2;
-    ctx.setLineDash([4, 3]);
-    for (const anom of state.analysis.anomalies) {
-      for (const [r, c] of anom.cells) {
-        const p0 = projectPoint(H, c / 20, r / 20);
-        const p1 = projectPoint(H, (c + 1) / 20, r / 20);
-        const p2 = projectPoint(H, (c + 1) / 20, (r + 1) / 20);
-        const p3 = projectPoint(H, c / 20, (r + 1) / 20);
-        ctx.beginPath();
-        ctx.moveTo(p0.x, p0.y); ctx.lineTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.lineTo(p3.x, p3.y);
-        ctx.closePath();
-        ctx.stroke();
-      }
-    }
-    ctx.restore();
-  }
-
-  // Projected recommended move
-  if (!state.calibrating && state.analysis && state.analysis.moves && state.analysis.moves.length > 0) {
-    const mv = state.analysis.moves[Math.min(state.selectedRank, state.analysis.moves.length - 1)];
-    const col = COLORS[state.activePlayer];
-    const pulse = 0.5 + 0.5 * Math.sin(ts * 0.006);
-
-    let sumX = 0, sumY = 0;
-    ctx.save();
-    for (const [r, c] of mv.cells) {
-      const p0 = projectPoint(H, c / 20, r / 20);
-      const p1 = projectPoint(H, (c + 1) / 20, r / 20);
-      const p2 = projectPoint(H, (c + 1) / 20, (r + 1) / 20);
-      const p3 = projectPoint(H, c / 20, (r + 1) / 20);
-      sumX += (p0.x + p2.x) * 0.5;
-      sumY += (p0.y + p2.y) * 0.5;
-
-      ctx.beginPath();
-      ctx.moveTo(p0.x, p0.y); ctx.lineTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.lineTo(p3.x, p3.y);
-      ctx.closePath();
-
-      ctx.fillStyle = col.fill;
-      ctx.fill();
-      ctx.strokeStyle = `rgba(255, 255, 255, ${0.72 + 0.28 * pulse})`;
-      ctx.lineWidth = 2.4;
-      ctx.stroke();
-    }
-
-    const cx = sumX / mv.cells.length;
-    const cy = sumY / mv.cells.length;
-    const tag = `#${mv.rank} ${mv.pieceName}`;
-    ctx.font = '600 12px "JetBrains Mono", monospace';
-    const tw = ctx.measureText(tag).width + 14;
-    const th = 22;
-    const bx = Math.max(8, Math.min(w - tw - 8, cx - tw * 0.5));
-    const by = Math.max(8, cy - th - 12);
-
-    ctx.fillStyle = 'rgba(12, 14, 17, 0.9)';
-    ctx.beginPath();
-    ctx.roundRect(bx, by, tw, th, 6);
-    ctx.fill();
-    ctx.strokeStyle = col.light;
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-
-    ctx.fillStyle = '#ffffff';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(tag, bx + tw * 0.5, by + th * 0.5 + 0.5);
-    ctx.restore();
-  }
-
-  // Draggable Corner Handles (sleek AR viewfinder brackets when auto-locked; round handles otherwise)
-  if (!state.editMode && !state.calibrating) {
-    if (isAutoLocked && state.draggingCorner === -1) {
-      const arm = 0.085;
-      const cornerSpecs = [
-        { u0: 0, v0: 0, du: arm, dv: arm },
-        { u0: 1, v0: 0, du: -arm, dv: arm },
-        { u0: 1, v0: 1, du: -arm, dv: -arm },
-        { u0: 0, v0: 1, du: arm, dv: -arm },
-      ];
-      ctx.save();
-      ctx.strokeStyle = '#4ade80';
-      ctx.lineWidth = 3.2;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      for (const cs of cornerSpecs) {
-        const a = projectPoint(H, cs.u0 + cs.du, cs.v0);
-        const c = projectPoint(H, cs.u0, cs.v0);
-        const b = projectPoint(H, cs.u0, cs.v0 + cs.dv);
-        ctx.beginPath();
-        ctx.moveTo(a.x, a.y);
-        ctx.lineTo(c.x, c.y);
-        ctx.lineTo(b.x, b.y);
-        ctx.stroke();
-      }
-      ctx.restore();
-    } else {
-      const labels = state.lang === 'ja' ? ['左上', '右上', '右下', '左下'] : ['TL', 'TR', 'BR', 'BL'];
-      for (let i = 0; i < 4; i++) {
-        const pt = state.quad[i];
-        const active = (state.draggingCorner === i);
-        ctx.save();
-        ctx.beginPath();
-        ctx.arc(pt.x, pt.y, active ? 18 : 13, 0, Math.PI * 2);
-        ctx.fillStyle = active ? 'rgba(255, 255, 255, 0.95)' : 'rgba(18, 21, 27, 0.85)';
-        ctx.fill();
-        ctx.strokeStyle = active ? COLORS[state.activePlayer].hex : '#ffffff';
-        ctx.lineWidth = active ? 3 : 2;
-        ctx.stroke();
-
-        ctx.fillStyle = active ? '#0c0e11' : '#ffffff';
-        ctx.font = state.lang === 'ja' ? '700 8px sans-serif' : '600 9px "JetBrains Mono", monospace';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(labels[i], pt.x, pt.y + 0.5);
-        ctx.restore();
+    if (liveActive && state.liveScanEnabled && !coach.busy && coach.ready && ts - state.lastScanTime > 260) {
+      state.lastScanTime = ts;
+      if (scanActiveMediaFrame(true)) {
+        requestAnalysis(false);
       }
     }
   }
+
+  renderArFrame(dom.ctx, w, h, ts, state, dom.video);
 }
 
+// Pointer gestures: corner dragging, 5-color tap/drag brush painting, and 5-tap Lab calibration
 function getPointerPos(e) {
-  const rect = canvas.getBoundingClientRect();
+  const rect = dom.canvas.getBoundingClientRect();
   return { x: e.clientX - rect.left, y: e.clientY - rect.top };
 }
 
@@ -1212,7 +768,7 @@ function paintAtPointer(pos) {
   }
 }
 
-canvas.addEventListener('pointerdown', (e) => {
+dom.canvas.addEventListener('pointerdown', (e) => {
   const pos = getPointerPos(e);
 
   if (state.calibrating) {
@@ -1241,7 +797,7 @@ canvas.addEventListener('pointerdown', (e) => {
     state.isPainting = true;
     state.paintDirty = false;
     paintAtPointer(pos);
-    canvas.setPointerCapture(e.pointerId);
+    dom.canvas.setPointerCapture(e.pointerId);
     return;
   }
 
@@ -1253,19 +809,19 @@ canvas.addEventListener('pointerdown', (e) => {
   }
   if (hit !== -1) {
     state.draggingCorner = hit;
-    canvas.setPointerCapture(e.pointerId);
+    dom.canvas.setPointerCapture(e.pointerId);
   }
 });
 
-canvas.addEventListener('pointermove', (e) => {
+dom.canvas.addEventListener('pointermove', (e) => {
   const pos = getPointerPos(e);
   if (state.isPainting && state.editMode) {
     paintAtPointer(pos);
     return;
   }
   if (state.draggingCorner === -1) return;
-  const w = state.stageW || canvas.clientWidth;
-  const h = state.stageH || canvas.clientHeight;
+  const w = state.stageW || dom.canvas.clientWidth;
+  const h = state.stageH || dom.canvas.clientHeight;
   state.quad[state.draggingCorner] = {
     x: Math.max(8, Math.min(w - 8, pos.x)),
     y: Math.max(8, Math.min(h - 8, pos.y)),
@@ -1288,58 +844,15 @@ function endPointerAction() {
     }
   }
 }
-canvas.addEventListener('pointerup', endPointerAction);
-canvas.addEventListener('pointercancel', endPointerAction);
+dom.canvas.addEventListener('pointerup', endPointerAction);
+dom.canvas.addEventListener('pointercancel', endPointerAction);
 
-function renderPiecesModal() {
-  if (!state.analysis || pieceCatalog.length === 0) return;
-  const color = COLORS[state.activePlayer];
-  const activeMask = state.overrideMask[state.activePlayer] >= 0
-    ? state.overrideMask[state.activePlayer]
-    : state.analysis.remMasks[state.activePlayer];
-
-  piecesSubtitleEl.textContent = t().piecesSub(colorName(state.activePlayer));
-  piecesGridEl.innerHTML = '';
-
-  for (const pc of pieceCatalog) {
-    const isRemaining = Boolean(activeMask & (1 << pc.id));
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = `piece-tile${isRemaining ? '' : ' is-used'}`;
-    btn.setAttribute('aria-pressed', isRemaining ? 'true' : 'false');
-
-    const cnv = document.createElement('canvas');
-    cnv.width = 56;
-    cnv.height = 44;
-    drawPieceMini(cnv.getContext('2d'), 56, 44, pc.cells, color.hex);
-
-    const lbl = document.createElement('span');
-    lbl.className = 'piece-tile-label';
-    lbl.textContent = `${pc.name} (${pc.size})`;
-
-    btn.appendChild(cnv);
-    btn.appendChild(lbl);
-    btn.addEventListener('click', () => {
-      const base = state.overrideMask[state.activePlayer] >= 0
-        ? state.overrideMask[state.activePlayer]
-        : state.analysis.remMasks[state.activePlayer];
-      state.overrideMask[state.activePlayer] = base ^ (1 << pc.id);
-      requestAnalysis(true);
-      renderPiecesModal();
-    });
-    piecesGridEl.appendChild(btn);
-  }
-}
-
-// Language switchers
-btnLang.addEventListener('click', () => {
-  applyLanguage(state.lang === 'en' ? 'ja' : 'en', true);
-});
+// UI event bindings
+dom.btnLang.addEventListener('click', () => applyLanguage(state.lang === 'en' ? 'ja' : 'en', true));
 document.querySelectorAll('.lang-opt').forEach((btn) => {
   btn.addEventListener('click', () => applyLanguage(btn.dataset.setLang, true));
 });
 
-// 4P / 2P mode switchers
 document.querySelectorAll('.mode-opt').forEach((btn) => {
   btn.addEventListener('click', () => {
     state.twoPlayerMode = (btn.dataset.setMode === '2p');
@@ -1349,13 +862,11 @@ document.querySelectorAll('.mode-opt').forEach((btn) => {
   });
 });
 
-// Brush swatch buttons
 document.querySelectorAll('.brush-btn').forEach((btn) => {
   btn.addEventListener('click', () => setBrushColor(Number(btn.dataset.brush)));
 });
 document.getElementById('btn-edit-done').addEventListener('click', () => setEditMode(false));
 
-// Calibration banner actions
 document.getElementById('btn-calib-skip').addEventListener('click', () => {
   if (state.calibStep < 4) {
     state.calibStep++;
@@ -1366,7 +877,6 @@ document.getElementById('btn-calib-skip').addEventListener('click', () => {
 });
 document.getElementById('btn-calib-cancel').addEventListener('click', () => stopCalibration(false));
 
-// Color picker
 document.querySelectorAll('.color-chip').forEach((btn) => {
   btn.addEventListener('click', () => {
     const colId = Number(btn.dataset.color);
@@ -1389,12 +899,12 @@ document.querySelectorAll('.rank-tab').forEach((btn) => {
   });
 });
 
-btnCamera.addEventListener('click', () => {
+dom.btnCamera.addEventListener('click', () => {
   if (state.sourceMode === 'camera') switchToDemoMode();
   else startCamera();
 });
 
-btnScan.addEventListener('click', () => {
+dom.btnScan.addEventListener('click', () => {
   if (state.sourceMode === 'camera') {
     if (state.isFrozen) resumeLiveCamera();
     else freezeCameraFrame();
@@ -1406,10 +916,10 @@ btnScan.addEventListener('click', () => {
   }
 });
 
-btnEdit.addEventListener('click', () => setEditMode(!state.editMode));
+dom.btnEdit.addEventListener('click', () => setEditMode(!state.editMode));
 
-btnApplyMove.addEventListener('click', () => {
-  if (!state.analysis || !state.analysis.moves || state.analysis.moves.length === 0) return;
+dom.btnApplyMove.addEventListener('click', () => {
+  if (!state.analysis?.moves?.length) return;
   const mv = state.analysis.moves[Math.min(state.selectedRank, state.analysis.moves.length - 1)];
   const colVal = state.activePlayer + 1;
   for (const [r, c] of mv.cells) {
@@ -1430,18 +940,15 @@ btnApplyMove.addEventListener('click', () => {
 });
 
 document.getElementById('btn-pieces').addEventListener('click', () => renderPiecesModal());
-document.getElementById('btn-scan-spread').addEventListener('click', () => {
-  spreadPiecesInput.click();
-});
+document.getElementById('btn-scan-spread').addEventListener('click', () => dom.spreadPiecesInput.click());
 
-spreadPiecesInput.addEventListener('change', (e) => {
+dom.spreadPiecesInput.addEventListener('change', (e) => {
   const file = e.target.files?.[0];
-  if (!file || pieceCatalog.length === 0) return;
+  if (!file || coach.pieceCatalog.length === 0) return;
   const url = URL.createObjectURL(file);
   const img = new Image();
   img.onload = () => {
-    const maxDim = 640;
-    const scale = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
+    const scale = Math.min(1, 640 / Math.max(img.naturalWidth, img.naturalHeight));
     const sw = Math.max(1, Math.round(img.naturalWidth * scale));
     const sh = Math.max(1, Math.round(img.naturalHeight * scale));
     sampleCanvas.width = sw;
@@ -1453,7 +960,7 @@ spreadPiecesInput.addEventListener('change', (e) => {
     const res = scanSpreadPiecesFromImageData(
       imgData,
       state.activePlayer,
-      pieceCatalog,
+      coach.pieceCatalog,
       state.satThreshold,
       state.calibration,
     );
@@ -1471,7 +978,7 @@ spreadPiecesInput.addEventListener('change', (e) => {
     showToast(t().toastSpreadDetected(res.pieces.length, cname, previewNames), false, 4500);
   };
   img.src = url;
-  spreadPiecesInput.value = '';
+  dom.spreadPiecesInput.value = '';
 });
 
 document.getElementById('btn-reset-overrides').addEventListener('click', () => {
@@ -1480,21 +987,11 @@ document.getElementById('btn-reset-overrides').addEventListener('click', () => {
   renderPiecesModal();
 });
 
-// Settings dialog actions
-document.getElementById('src-camera').addEventListener('click', () => {
-  settingsDialog.close();
-  startCamera();
-});
-document.getElementById('src-photo').addEventListener('click', () => {
-  settingsDialog.close();
-  photoInput.click();
-});
-document.getElementById('src-demo').addEventListener('click', () => {
-  settingsDialog.close();
-  switchToDemoMode();
-});
+document.getElementById('src-camera').addEventListener('click', () => { dom.settingsDialog.close(); startCamera(); });
+document.getElementById('src-photo').addEventListener('click', () => { dom.settingsDialog.close(); dom.photoInput.click(); });
+document.getElementById('src-demo').addEventListener('click', () => { dom.settingsDialog.close(); switchToDemoMode(); });
 
-photoInput.addEventListener('change', (e) => {
+dom.photoInput.addEventListener('change', (e) => {
   const file = e.target.files?.[0];
   if (!file) return;
   const url = URL.createObjectURL(file);
@@ -1504,9 +1001,7 @@ photoInput.addEventListener('change', (e) => {
     state.sourceMode = 'photo';
     state.photoImage = img;
     state.isFrozen = false;
-    state.motionHolding = false;
-    state.stabilizer.reset();
-    state.motionGate.reset();
+    resetTransientState({ resetTracker: true, clearProbs: true });
     setStatus('statusPhoto', 'is-frozen');
     syncDynamicLabels();
     const snapped = autoSnapBoardQuad(true);
@@ -1517,24 +1012,24 @@ photoInput.addEventListener('change', (e) => {
     URL.revokeObjectURL(url);
   };
   img.src = url;
-  photoInput.value = '';
+  dom.photoInput.value = '';
 });
 
-aiModeSelect.addEventListener('change', () => {
-  state.mctsSims = Number(aiModeSelect.value);
+dom.aiModeSelect.addEventListener('change', () => {
+  state.mctsSims = Number(dom.aiModeSelect.value);
   requestAnalysis(true);
 });
 
-satSlider.addEventListener('input', () => {
-  state.satThreshold = Number(satSlider.value);
-  satValueEl.textContent = state.satThreshold.toFixed(2);
+dom.satSlider.addEventListener('input', () => {
+  state.satThreshold = Number(dom.satSlider.value);
+  dom.satValueEl.textContent = state.satThreshold.toFixed(2);
   if (state.sourceMode === 'photo' || state.isFrozen) {
     if (scanActiveMediaFrame(false)) requestAnalysis(true);
   }
 });
 
 document.getElementById('btn-start-calib').addEventListener('click', () => {
-  settingsDialog.close();
+  dom.settingsDialog.close();
   startCalibration();
 });
 document.getElementById('btn-reset-calib').addEventListener('click', () => {
@@ -1547,16 +1042,12 @@ document.getElementById('btn-reset-calib').addEventListener('click', () => {
   showToast(t().toastCalibReset, false, 2600);
 });
 
-trackPill.addEventListener('click', () => {
+dom.trackPill.addEventListener('click', () => {
   const isManual = !state.autoTrackQuad || state.trackManualOverride;
   if (isManual) {
     state.autoTrackQuad = true;
-    state.trackManualOverride = false;
-    chkAutoTrack.checked = true;
-    state.quadTracker.reset();
-    state.motionGate.reset();
-    state.motionHolding = false;
-    state.trackStatus = 'searching';
+    dom.chkAutoTrack.checked = true;
+    resetTransientState({ resetTracker: true });
     syncTrackPill();
     showToast(t().toastTrackAutoOn, false, 2800);
   } else {
@@ -1568,113 +1059,45 @@ trackPill.addEventListener('click', () => {
   }
 });
 
-chkAutoTrack.addEventListener('change', () => {
-  state.autoTrackQuad = chkAutoTrack.checked;
-  if (state.autoTrackQuad) {
-    state.trackManualOverride = false;
-    state.quadTracker.reset();
-    state.motionGate.reset();
-    state.motionHolding = false;
-    state.trackStatus = 'searching';
-  }
+dom.chkAutoTrack.addEventListener('change', () => {
+  state.autoTrackQuad = dom.chkAutoTrack.checked;
+  if (state.autoTrackQuad) resetTransientState({ resetTracker: true });
   syncTrackPill();
 });
-chkLiveScan.addEventListener('change', () => { state.liveScanEnabled = chkLiveScan.checked; });
-chkShowDots.addEventListener('change', () => { state.showCellDots = chkShowDots.checked; });
+dom.chkLiveScan.addEventListener('change', () => { state.liveScanEnabled = dom.chkLiveScan.checked; });
+dom.chkShowDots.addEventListener('change', () => { state.showCellDots = dom.chkShowDots.checked; });
 
 document.getElementById('btn-auto-snap').addEventListener('click', () => {
-  settingsDialog.close();
+  dom.settingsDialog.close();
   autoSnapBoardQuad(false);
 });
 document.getElementById('btn-reset-quad').addEventListener('click', () => {
-  state.quad = makeDefaultQuad(state.stageW || canvas.clientWidth, state.stageH || canvas.clientHeight);
-  state.quadTracker.reset();
-  state.motionGate.reset();
-  state.trackManualOverride = false;
-  state.motionHolding = false;
-  state.trackStatus = 'searching';
+  state.quad = makeDefaultQuad(state.stageW || dom.canvas.clientWidth, state.stageH || dom.canvas.clientHeight);
+  resetTransientState({ resetTracker: true });
   syncTrackPill();
   if (state.sourceMode === 'photo' || state.isFrozen) {
     if (scanActiveMediaFrame(false)) requestAnalysis(true);
   }
-  settingsDialog.close();
+  dom.settingsDialog.close();
 });
 document.getElementById('btn-clear-board').addEventListener('click', () => {
   state.grid.fill(0);
-  state.cellProbs = null;
-  state.cellConfidence = null;
-  state.repairedMap.clear();
-  state.overrideMask = [-1, -1, -1, -1];
+  resetTransientState({ clearProbs: true, clearOverrides: true });
   requestAnalysis(true);
-  settingsDialog.close();
+  dom.settingsDialog.close();
   showToast(t().toastCleared, false, 2000);
 });
 
 window.addEventListener('resize', resizeCanvas);
 
-async function initMainThreadFallback() {
-  mainWasm = await createBlokusCoach();
-  mainWasm._init_engine();
-  mainGridPtr = mainWasm._get_grid_ptr();
-  mainProbsPtr = mainWasm._get_probs_ptr();
-  mainWasm._get_piece_catalog();
-  pieceCatalog = JSON.parse(mainWasm.UTF8ToString(mainWasm._get_result_ptr()));
-  state.engineReady = true;
-  switchToDemoMode();
-  showToast(t().toastInit, false, 4500);
-}
-
-async function init() {
+function init() {
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {});
   }
   applyLanguage(state.lang, false);
   resizeCanvas();
   requestAnimationFrame(renderLoop);
-
-  try {
-    worker = new Worker(new URL('./coach_worker.js', import.meta.url), { type: 'module' });
-    worker.onmessage = (event) => {
-      const msg = event.data;
-      if (msg.type === 'ready') {
-        pieceCatalog = msg.catalog;
-        state.engineReady = true;
-        switchToDemoMode();
-        showToast(t().toastInit, false, 4500);
-      } else if (msg.type === 'demo') {
-        state.grid = new Uint8Array(msg.grid);
-        requestAnalysis(true);
-      } else if (msg.type === 'result') {
-        handleAnalysisResult(msg.requestId, msg.data);
-      } else if (msg.type === 'error') {
-        if (msg.requestId === state.latestRequestId) state.isAnalyzing = false;
-        setStatus('statusError');
-        showToast(t().toastWasmError(msg.message), true, 0);
-      }
-    };
-    worker.onerror = async () => {
-      // Fallback cleanly to main thread if module workers are unsupported
-      worker?.terminate();
-      worker = null;
-      if (!state.engineReady) {
-        try {
-          await initMainThreadFallback();
-        } catch (err) {
-          setStatus('statusError');
-          showToast(t().toastWasmError(err.message), true, 0);
-        }
-      }
-    };
-    worker.postMessage({ type: 'init' });
-  } catch {
-    worker = null;
-    try {
-      await initMainThreadFallback();
-    } catch (err) {
-      setStatus('statusError');
-      showToast(t().toastWasmError(err.message), true, 0);
-    }
-  }
+  coach.init();
 }
 
 init();

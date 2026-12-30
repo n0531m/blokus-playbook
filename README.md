@@ -32,8 +32,8 @@ Requires `g++` (C++20, pthreads) and `make` (plus `em++` / Emscripten for `make 
 # Compile all native binaries (blokus_sim, piece_telemetry, train_rl)
 make build
 
-# Run fast bitboard & Blokus rule invariant unit checks
-./build/blokus_sim --verify-only
+# Run full automated regression suite (bitboard engine, WASM coach repair/MCTS, vision CV, i18n, PWA)
+make test
 
 # Evaluate the pretrained v2 RL-MLP and RL-MCTS agents (~45 seconds)
 make eval-rl

@@ -658,6 +658,19 @@ struct MCTSNode {
     std::vector<std::unique_ptr<MCTSNode>> children;
 };
 
+struct MCTSRootResult {
+    int move_id = -1;
+    int visits = 0;
+    double q_value = 0.0;
+    double prior = 0.0;
+};
+
+struct ScoredCandidate {
+    int move_id = -1;
+    double logit = 0.0;
+    double prior = 0.0;
+};
+
 struct MCTSAgent {
     const RLModel& model;
     int num_sims = 96;
@@ -682,18 +695,13 @@ struct MCTSAgent {
         return -1;
     }
 
-    std::array<double, 4> expand_and_eval(MCTSNode* node, GameState& st, MoveGen& mg,
-                                          std::vector<int>& legal) const {
-        int p = advance_to_playable(st, mg, legal);
-        if (p == -1) {
-            node->expanded = true;
-            node->is_terminal = true;
-            return st.terminal_utilities();
-        }
-        node->player_to_move = p;
-
-        TurnContext ctx = build_turn_context(st, p);
+    // Score legal moves with PolicyNet (+ 2P team adjustment), keep top-K, and compute softmax priors
+    std::vector<ScoredCandidate> score_candidates(const GameState& st, int p,
+                                                  const std::vector<int>& legal,
+                                                  const TurnContext& ctx) const {
         size_t K = legal.size();
+        if (K == 0) return {};
+
         std::vector<std::pair<double, int>> scored;
         scored.reserve(K);
         double feat[ACTION_FEAT_DIM];
@@ -715,18 +723,35 @@ struct MCTSAgent {
 
         double max_z = scored[0].first / prior_temp;
         double sum_exp = 0.0;
-        std::vector<double> priors(keep);
+        std::vector<ScoredCandidate> out(keep);
         for (size_t i = 0; i < keep; ++i) {
-            priors[i] = std::exp((scored[i].first / prior_temp) - max_z);
-            sum_exp += priors[i];
+            double pr = std::exp((scored[i].first / prior_temp) - max_z);
+            out[i] = {scored[i].second, scored[i].first, pr};
+            sum_exp += pr;
         }
         double inv = 1.0 / sum_exp;
+        for (size_t i = 0; i < keep; ++i) out[i].prior *= inv;
+        return out;
+    }
 
-        node->children.reserve(keep);
-        for (size_t i = 0; i < keep; ++i) {
+    std::array<double, 4> expand_and_eval(MCTSNode* node, GameState& st, MoveGen& mg,
+                                          std::vector<int>& legal) const {
+        int p = advance_to_playable(st, mg, legal);
+        if (p == -1) {
+            node->expanded = true;
+            node->is_terminal = true;
+            return st.terminal_utilities();
+        }
+        node->player_to_move = p;
+
+        TurnContext ctx = build_turn_context(st, p);
+        auto cands = score_candidates(st, p, legal, ctx);
+
+        node->children.reserve(cands.size());
+        for (const auto& c : cands) {
             auto ch = std::make_unique<MCTSNode>();
-            ch->move_id = scored[i].second;
-            ch->prior = priors[i] * inv;
+            ch->move_id = c.move_id;
+            ch->prior = c.prior;
             node->children.push_back(std::move(ch));
         }
         node->expanded = true;
@@ -734,29 +759,42 @@ struct MCTSAgent {
         return model.value.eval_all_players(st);
     }
 
-    // Runs MCTS from root_state and returns (move_id, visits) sorted by visits descending.
+    // Runs PUCT MCTS from pre-scored root candidates and returns results sorted by visits (tie-broken by Q).
     // Optionally blends Dirichlet-like Gamma noise into root priors for Expert Iteration exploration.
-    std::vector<std::pair<int, int>> search_root(const GameState& root_state, int p, MoveGen& mg,
-                                                 std::mt19937_64& rng, bool add_root_noise = false) const {
-        std::vector<int> legal;
-        mg.generate(root_state, p, legal);
-        if (legal.empty()) return {};
-        if (legal.size() == 1) return {{legal[0], 1}};
+    std::vector<MCTSRootResult> search_from_candidates(
+        const GameState& root_state, int p, MoveGen& mg,
+        const std::vector<ScoredCandidate>& root_candidates,
+        std::mt19937_64* rng = nullptr, bool add_root_noise = false) const {
+        if (root_candidates.empty()) return {};
+        if (root_candidates.size() == 1 || num_sims <= 0) {
+            std::vector<MCTSRootResult> out;
+            out.reserve(root_candidates.size());
+            for (const auto& c : root_candidates) {
+                out.push_back({c.move_id, root_candidates.size() == 1 ? 1 : 0, c.logit, c.prior});
+            }
+            return out;
+        }
 
         GameState st0 = root_state;
         st0.current_player = p;
 
         auto root = std::make_unique<MCTSNode>();
-        expand_and_eval(root.get(), st0, mg, legal);
-        if (root->children.empty()) return {};
-        if (root->children.size() == 1) return {{root->children[0]->move_id, 1}};
+        root->player_to_move = p;
+        root->expanded = true;
+        root->children.reserve(root_candidates.size());
+        for (const auto& c : root_candidates) {
+            auto ch = std::make_unique<MCTSNode>();
+            ch->move_id = c.move_id;
+            ch->prior = c.prior;
+            root->children.push_back(std::move(ch));
+        }
 
-        if (add_root_noise) {
+        if (add_root_noise && rng != nullptr) {
             std::gamma_distribution<double> gdist(0.35, 1.0);
             std::vector<double> dir(root->children.size());
             double dsum = 0.0;
             for (size_t i = 0; i < dir.size(); ++i) {
-                dir[i] = gdist(rng);
+                dir[i] = gdist(*rng);
                 dsum += dir[i];
             }
             if (dsum > 1e-12) {
@@ -768,6 +806,8 @@ struct MCTSAgent {
 
         std::vector<MCTSNode*> path;
         path.reserve(64);
+        std::vector<int> sim_legal;
+        sim_legal.reserve(1024);
 
         for (int sim = 0; sim < num_sims; ++sim) {
             GameState sim_st = st0;
@@ -802,7 +842,7 @@ struct MCTSAgent {
             if (cur->is_terminal) {
                 leaf_vals = sim_st.terminal_utilities();
             } else {
-                leaf_vals = expand_and_eval(cur, sim_st, mg, legal);
+                leaf_vals = expand_and_eval(cur, sim_st, mg, sim_legal);
             }
 
             for (MCTSNode* n : path) {
@@ -819,10 +859,32 @@ struct MCTSAgent {
                       return qa > qb;
                   });
 
-        std::vector<std::pair<int, int>> out;
+        std::vector<MCTSRootResult> out;
         out.reserve(root->children.size());
         for (const auto& ch : root->children) {
-            out.push_back({ch->move_id, ch->visits});
+            double q = ch->visits ? (ch->value_sum[p] / ch->visits) : 0.0;
+            out.push_back({ch->move_id, ch->visits, q, ch->prior});
+        }
+        return out;
+    }
+
+    // Runs MCTS from root_state and returns (move_id, visits) sorted by visits descending.
+    // Optionally blends Dirichlet-like Gamma noise into root priors for Expert Iteration exploration.
+    std::vector<std::pair<int, int>> search_root(const GameState& root_state, int p, MoveGen& mg,
+                                                 std::mt19937_64& rng, bool add_root_noise = false) const {
+        std::vector<int> legal;
+        mg.generate(root_state, p, legal);
+        if (legal.empty()) return {};
+        if (legal.size() == 1) return {{legal[0], 1}};
+
+        TurnContext ctx = build_turn_context(root_state, p);
+        auto cands = score_candidates(root_state, p, legal, ctx);
+        auto detailed = search_from_candidates(root_state, p, mg, cands, &rng, add_root_noise);
+
+        std::vector<std::pair<int, int>> out;
+        out.reserve(detailed.size());
+        for (const auto& r : detailed) {
+            out.push_back({r.move_id, r.visits});
         }
         return out;
     }
