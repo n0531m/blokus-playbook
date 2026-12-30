@@ -182,11 +182,37 @@ Our mirror-match simulations (600 games per strategy) proved that Blokus has a s
 
 ---
 
+## 8. What Self-Play Reinforcement Learning Independently Discovered
+
+To verify whether these human principles emerge without hand-coding, we trained a 4-player neural agent ([src/rl_agent.hpp](src/rl_agent.hpp), [src/train_rl.cpp](src/train_rl.cpp)) **from random weights via pure self-play + historical-league PPO**—never showing it `Phase Tactician` during training.
+
+### Independent Strategic Discoveries (Top Learned Policy Sensitivities)
+Starting from 0.0% win rate (−28.2 avg score), the self-play MLP independently converged on the same core rules of this playbook:
+- **Largest pieces & early reach first:** `piece_size` (`+2.08`), `reach_from_corner` (`+1.80`), and `piece_center_score` (`+1.55`).
+- **Save the `1×1` monomino:** `played_I1` (`−1.74`) — the network learned on its own to hold `I1` in reserve.
+- **Spacious territory over raw corners:** `expand_volume_2step` (`+1.57`), `delta_own_corners` (`+1.45`), and `spacious_corners_ge2` (`+1.39`).
+- **Shed danger pentominoes early:** Strong negative weights on still holding `rem_pentominoes` (`−1.45`), `rem_has_I5` (`−1.42`), and `rem_has_U5_V5` (`−1.39`).
+
+### Adding Lookahead (4-Player Max$^n$ PUCT MCTS)
+Pairing the self-play Policy MLP and 4-player State-Value Critic with **128-simulation PUCT MCTS** produced our strongest agent overall, decisively beating 3 copies of `Phase Tactician` across balanced seats (where equal-strength parity is 25.0%):
+
+| Agent | vs. 3× Phase Tactician Win % | Agent Avg Score | 3× Opponents Avg Score | Full Clear % |
+|---|---:|---:|---:|---:|
+| **RL-MLP (0 sims, 1-ply)** | 16.2% | −15.1 | −13.3 | 1.0% |
+| **RL-MCTS (64 sims)** | **31.9%** | −13.6 | −13.8 | 1.2% |
+| **RL-MCTS (128 sims)** | **44.4%** | **−9.0** | −15.1 | **7.5%** |
+
+> [!TIP]
+> **Human Lesson from MCTS:** Pure intuition (1-ply heuristics) can match or beat a 1-ply neural net, but **reading 2–3 turns ahead around contested center intersections** (what MCTS does automatically) swings scores by **+6 full squares per game**.
+
+---
+
 ### Simulation Reference
-All numbers in this playbook come from [blokus_sim.cpp](src/blokus_sim.cpp) and [piece_telemetry.cpp](src/piece_telemetry.cpp):
+All numbers in this playbook come from [src/blokus_sim.cpp](src/blokus_sim.cpp), [src/piece_telemetry.cpp](src/piece_telemetry.cpp), and [src/train_rl.cpp](src/train_rl.cpp):
 - **Experiment 1 (4P Balanced Tournament):** 1,680 games (all 35 pods × 24 seat permutations × 2 reps)
 - **Experiment 2 (1-vs-3 Invasions):** 2,640 games (11 matchups × 240 balanced-seat games)
 - **Experiment 3 (2P Classic Blokus):** 2,400 games (8 pairs × 300 swapped-seat games)
 - **Experiment 4 (Ablation Study):** 2,800 games (7 variants × 400 games vs. 3× Phase Tactician)
 - **Experiment 5 (Seat-Order Mirrors):** 3,000 games (5 strategies × 600 mirror games)
 - **Piece Telemetry Pass:** 800 mixed high-level games (1,600 Phase Tactician + 800 Corner Builder player-games)
+- **Self-Play RL + MCTS Suite:** 7,680 self-play training games + 1,960 held-out evaluation games ([models/rl_4p_weights.txt](models/rl_4p_weights.txt))
