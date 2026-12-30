@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <iomanip>
 #include <iostream>
 #include <mutex>
@@ -30,7 +31,38 @@ struct EvalStats {
     double avg_rem() const { return games ? rem_sq_sum / games : 0.0; }
     double clear_rate() const { return games ? 100.0 * full_clears / games : 0.0; }
     double mono_rate() const { return games ? 100.0 * mono_bonuses / games : 0.0; }
+
+    // Wilson score 95% interval for the win rate (tie shares counted fractionally), in percent
+    std::pair<double, double> win_ci95() const {
+        if (games == 0) return {0.0, 0.0};
+        const double z = 1.959963984540054;
+        double n = games, p = wins / n;
+        double denom = 1.0 + z * z / n;
+        double center = (p + z * z / (2.0 * n)) / denom;
+        double half = z * std::sqrt(p * (1.0 - p) / n + z * z / (4.0 * n * n)) / denom;
+        return {100.0 * std::max(0.0, center - half), 100.0 * std::min(1.0, center + half)};
+    }
 };
+
+// "46.9% [36.4, 57.6]" style formatting for tables
+inline std::string fmt_win_ci(const EvalStats& s) {
+    auto [lo, hi] = s.win_ci95();
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%5.1f%% [%4.1f,%5.1f]", s.win_rate(), lo, hi);
+    return buf;
+}
+
+inline EvalStats merge_stats(const EvalStats& a, const EvalStats& b) {
+    EvalStats m;
+    m.games = a.games + b.games;
+    m.wins = a.wins + b.wins;
+    m.score_sum = a.score_sum + b.score_sum;
+    m.opp_score_sum = a.opp_score_sum + b.opp_score_sum;
+    m.rem_sq_sum = a.rem_sq_sum + b.rem_sq_sum;
+    m.full_clears = a.full_clears + b.full_clears;
+    m.mono_bonuses = a.mono_bonuses + b.mono_bonuses;
+    return m;
+}
 
 // Evaluate 1 RL agent (MLP or MCTS) vs 3x Heuristic opponent (or 3x RL-MLP) across balanced seats
 inline EvalStats eval_1v3(const RLModel& model, bool use_mcts, int mcts_sims,
@@ -106,6 +138,30 @@ inline EvalStats eval_1v3(const RLModel& model, bool use_mcts, int mcts_sims,
     for (int t = 0; t < num_threads; ++t) threads.emplace_back(worker, t);
     for (auto& th : threads) th.join();
     return total;
+}
+
+// Checkpoint-selection opponent pool. Deliberately EXCLUDES the reported held-out opponents
+// (Phase Tactician, Aggressive Blocker, Big-First) so headline benchmarks stay unbiased.
+inline const std::array<HeuristicType, 2>& selection_pool() {
+    static const std::array<HeuristicType, 2> pool = {HeuristicType::CORNER_BUILDER, HeuristicType::CENTER_RUSH};
+    return pool;
+}
+
+inline bool is_selection_opponent(HeuristicType h) {
+    for (auto s : selection_pool()) if (s == h) return true;
+    return false;
+}
+
+// Pooled 1-vs-3 evaluation across the selection pool (games_per_seat per opponent type)
+inline EvalStats eval_selection_pool(const RLModel& model, bool use_mcts, int mcts_sims,
+                                     int games_per_seat, int num_threads, uint64_t seed) {
+    EvalStats pooled;
+    int k = 0;
+    for (auto opp : selection_pool()) {
+        pooled = merge_stats(pooled, eval_1v3(model, use_mcts, mcts_sims, opp, false, games_per_seat,
+                                              num_threads, seed + 7919ULL * (++k)));
+    }
+    return pooled;
 }
 
 // Balanced 4-Player Tournament with RL-MLP + 5 core heuristics (all C(6,4)=15 pods x 24 perms = 360 games x 2 = 720 games)
@@ -204,12 +260,12 @@ inline void run_mixed_tournament(const RLModel& model, int num_threads, uint64_t
     std::cout << "\n=== BENCHMARK A: BALANCED 4-PLAYER TOURNAMENT (" << jobs.size()
               << " games, 480/strategy) ===\n";
     std::cout << std::left << std::setw(22) << "Strategy"
-              << std::right << std::setw(9) << "Win%"
+              << std::right << std::setw(22) << "Win% [95% CI]"
               << std::setw(11) << "AvgScore"
               << std::setw(10) << "RemSq"
               << std::setw(10) << "Clear%"
               << std::setw(10) << "1x1Bon%" << "\n";
-    std::cout << std::string(72, '-') << "\n";
+    std::cout << std::string(85, '-') << "\n";
 
     std::vector<int> ord(NUM_BOTS);
     std::iota(ord.begin(), ord.end(), 0);
@@ -219,7 +275,7 @@ inline void run_mixed_tournament(const RLModel& model, int num_threads, uint64_t
     for (int b : ord) {
         std::cout << std::left << std::setw(22) << names[b]
                   << std::right << std::fixed << std::setprecision(1)
-                  << std::setw(8) << stats[b].win_rate() << "%"
+                  << std::setw(22) << fmt_win_ci(stats[b])
                   << std::setw(11) << stats[b].avg_score()
                   << std::setw(10) << stats[b].avg_rem()
                   << std::setw(9) << stats[b].clear_rate() << "%"
@@ -268,17 +324,30 @@ inline void print_learned_feature_importance(const RLModel& model) {
     }
 }
 
-inline void run_full_benchmarks(const RLModel& model, int num_threads) {
-    run_mixed_tournament(model, num_threads, 99001ULL);
-
-    std::cout << "\n=== BENCHMARK B: 1-vs-3 INVASIONS (RL-MLP vs Held-Out Heuristics, 200 games each) ===\n";
-    std::cout << "(Equal-strength baseline = 25.0%)\n";
-    std::cout << std::left << std::setw(40) << "Matchup"
-              << std::right << std::setw(9) << "Win%"
+inline void print_matchup_header() {
+    std::cout << std::left << std::setw(44) << "Matchup"
+              << std::right << std::setw(22) << "Win% [95% CI]"
               << std::setw(10) << "RLScore"
               << std::setw(10) << "OppScore"
               << std::setw(10) << "Clear%" << "\n";
-    std::cout << std::string(79, '-') << "\n";
+    std::cout << std::string(96, '-') << "\n";
+}
+
+inline void print_matchup_row(const std::string& label, const EvalStats& st) {
+    std::cout << std::left << std::setw(44) << label
+              << std::right << std::fixed << std::setprecision(1)
+              << std::setw(22) << fmt_win_ci(st)
+              << std::setw(10) << st.avg_score()
+              << std::setw(10) << st.avg_opp_score()
+              << std::setw(9) << st.clear_rate() << "%\n";
+}
+
+inline void run_full_benchmarks(const RLModel& model, int num_threads) {
+    run_mixed_tournament(model, num_threads, 99001ULL);
+
+    std::cout << "\n=== BENCHMARK B: 1-vs-3 INVASIONS (RL-MLP, 200 balanced-seat games each) ===\n";
+    std::cout << "(Equal-strength baseline = 25.0%; [sel] = used for checkpoint selection, others held out)\n";
+    print_matchup_header();
 
     std::vector<HeuristicType> opps = {
         HeuristicType::BIG_FIRST,
@@ -289,46 +358,18 @@ inline void run_full_benchmarks(const RLModel& model, int num_threads) {
     };
     for (auto opp : opps) {
         auto st = eval_1v3(model, false, 0, opp, false, 50, num_threads, 100000ULL + (int)opp * 997);
-        std::string label = "RL-MLP vs 3x " + heuristic_name(opp);
-        std::cout << std::left << std::setw(40) << label
-                  << std::right << std::fixed << std::setprecision(1)
-                  << std::setw(8) << st.win_rate() << "%"
-                  << std::setw(10) << st.avg_score()
-                  << std::setw(10) << st.avg_opp_score()
-                  << std::setw(9) << st.clear_rate() << "%\n";
+        std::string label = "RL-MLP vs 3x " + heuristic_name(opp) + (is_selection_opponent(opp) ? " [sel]" : "");
+        print_matchup_row(label, st);
     }
 
-    std::cout << "\n=== BENCHMARK C: PUCT MCTS HYBRID SCALING (80 balanced-seat games each) ===\n";
-    std::cout << std::left << std::setw(40) << "Matchup"
-              << std::right << std::setw(9) << "Win%"
-              << std::setw(10) << "RLScore"
-              << std::setw(10) << "OppScore"
-              << std::setw(10) << "Clear%" << "\n";
-    std::cout << std::string(79, '-') << "\n";
-
-    auto m64_tac = eval_1v3(model, true, 64, HeuristicType::PHASE_TACTICIAN, false, 20, num_threads, 200001ULL);
-    std::cout << std::left << std::setw(40) << "RL-MCTS (64 sims) vs 3x Phase Tactician"
-              << std::right << std::fixed << std::setprecision(1)
-              << std::setw(8) << m64_tac.win_rate() << "%"
-              << std::setw(10) << m64_tac.avg_score()
-              << std::setw(10) << m64_tac.avg_opp_score()
-              << std::setw(9) << m64_tac.clear_rate() << "%\n";
-
-    auto m128_tac = eval_1v3(model, true, 128, HeuristicType::PHASE_TACTICIAN, false, 20, num_threads, 200101ULL);
-    std::cout << std::left << std::setw(40) << "RL-MCTS (128 sims) vs 3x Phase Tactician"
-              << std::right << std::fixed << std::setprecision(1)
-              << std::setw(8) << m128_tac.win_rate() << "%"
-              << std::setw(10) << m128_tac.avg_score()
-              << std::setw(10) << m128_tac.avg_opp_score()
-              << std::setw(9) << m128_tac.clear_rate() << "%\n";
-
-    auto m96_mlp = eval_1v3(model, true, 96, HeuristicType::RANDOM, true, 20, num_threads, 200201ULL);
-    std::cout << std::left << std::setw(40) << "RL-MCTS (96 sims) vs 3x RL-MLP"
-              << std::right << std::fixed << std::setprecision(1)
-              << std::setw(8) << m96_mlp.win_rate() << "%"
-              << std::setw(10) << m96_mlp.avg_score()
-              << std::setw(10) << m96_mlp.avg_opp_score()
-              << std::setw(9) << m96_mlp.clear_rate() << "%\n";
+    std::cout << "\n=== BENCHMARK C: PUCT MCTS HYBRID SCALING (160 balanced-seat games each, held-out) ===\n";
+    print_matchup_header();
+    print_matchup_row("RL-MCTS (64 sims) vs 3x Phase Tactician",
+                      eval_1v3(model, true, 64, HeuristicType::PHASE_TACTICIAN, false, 40, num_threads, 200001ULL));
+    print_matchup_row("RL-MCTS (128 sims) vs 3x Phase Tactician",
+                      eval_1v3(model, true, 128, HeuristicType::PHASE_TACTICIAN, false, 40, num_threads, 200101ULL));
+    print_matchup_row("RL-MCTS (96 sims) vs 3x RL-MLP",
+                      eval_1v3(model, true, 96, HeuristicType::RANDOM, true, 40, num_threads, 200201ULL));
 
     print_learned_feature_importance(model);
 }

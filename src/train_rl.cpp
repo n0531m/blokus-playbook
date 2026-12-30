@@ -325,13 +325,13 @@ int main(int argc, char** argv) {
                   << std::setw(9) << "Ent"
                   << std::setw(10) << "ValMSE"
                   << std::setw(10) << "SPScore"
-                  << std::setw(15) << "vs3xTacWin%"
-                  << std::setw(11) << "vs3xTacSc"
+                  << std::setw(15) << "vsSelPoolWin%"
+                  << std::setw(11) << "vsSelSc"
                   << std::setw(9) << "Time(s)" << "\n";
         std::cout << std::string(78, '-') << "\n";
 
-        // Baseline check at Iter 0 (untrained random weights or warm-start checkpoint)
-        auto ev = eval_1v3(model, false, 0, HeuristicType::PHASE_TACTICIAN, false, 20, num_threads, 50000ULL);
+        // Baseline check at Iter 0 against the selection pool (never the held-out Phase Tactician)
+        auto ev = eval_selection_pool(model, false, 0, 10, num_threads, 50000ULL);
         std::cout << std::left << std::setw(6) << 0
                   << std::right << std::setw(8) << 0
                   << std::fixed << std::setprecision(2)
@@ -511,10 +511,10 @@ int main(int argc, char** argv) {
             if (league.size() > 16) league.erase(league.begin());
         }
 
-        // Periodic held-out evaluation against 3x Phase Tactician (120 balanced-seat games)
+        // Periodic checkpoint-selection evaluation vs Corner Builder + Center Rush (120 balanced-seat games).
+        // Phase Tactician / Aggressive Blocker / Big-First are never consulted here so they stay held out.
         if (iter % 20 == 0 || iter == total_iters) {
-            auto ev = eval_1v3(model, false, 0, HeuristicType::PHASE_TACTICIAN, false, 30, num_threads,
-                               50000ULL + iter * 131);
+            auto ev = eval_selection_pool(model, false, 0, 15, num_threads, 50000ULL + iter * 131);
             double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             std::cout << std::left << std::setw(6) << iter
                       << std::right << std::setw(8) << (iter * batch_games)
@@ -534,9 +534,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Score Stage-1 best model on both 1-ply (120 games) and MCTS-64 (80 games) vs 3x Phase Tactician
-    auto s1_mlp = eval_1v3(best_model, false, 0, HeuristicType::PHASE_TACTICIAN, false, 30, num_threads, 710001ULL);
-    auto s1_mcts = eval_1v3(best_model, true, 64, HeuristicType::PHASE_TACTICIAN, false, 20, num_threads, 720001ULL);
+    // Score Stage-1 best model on both 1-ply (120 games) and MCTS-64 (80 games) vs the selection pool
+    auto s1_mlp = eval_selection_pool(best_model, false, 0, 15, num_threads, 710001ULL);
+    auto s1_mcts = eval_selection_pool(best_model, true, 64, 10, num_threads, 720001ULL);
     double best_combined = s1_mcts.win_rate() + 0.5 * s1_mlp.win_rate();
     std::cout << "\n[STAGE 1 BEST] MLP-1ply: " << std::fixed << std::setprecision(1)
               << s1_mlp.win_rate() << "% (" << s1_mlp.avg_score() << ") | MCTS-64: "
@@ -670,8 +670,8 @@ int main(int argc, char** argv) {
                 last_vmse = 2.0 * lsum / std::max<size_t>(1, v_order.size());
             }
 
-            auto ev_mlp = eval_1v3(model, false, 0, HeuristicType::PHASE_TACTICIAN, false, 30, num_threads, 710001ULL);
-            auto ev_mcts = eval_1v3(model, true, 64, HeuristicType::PHASE_TACTICIAN, false, 20, num_threads, 720001ULL);
+            auto ev_mlp = eval_selection_pool(model, false, 0, 15, num_threads, 710001ULL);
+            auto ev_mcts = eval_selection_pool(model, true, 64, 10, num_threads, 720001ULL);
             double combined = ev_mcts.win_rate() + 0.5 * ev_mlp.win_rate();
             double rdt = std::chrono::duration<double>(std::chrono::steady_clock::now() - rt0).count();
 

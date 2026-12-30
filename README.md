@@ -24,7 +24,7 @@ A simulation-backed **Blokus Strategy Playbook**, a fast C++20 bitboard engine, 
   - **PolicyNet (`42 → 48 tanh + residual linear skip → 1`, 2,154 params):** Evaluates legal afterstates across phase, piece-specific hand indicators, spacious corner quality, 2-step expansion volume, **3-layer bitboard Voronoi territory ratio/margin**, **2×2 pocket & 1×4 lane reachability**, frontier spread, and opponent corner pressure (teammate-aware in 2P mode).
   - **ValueNet (`28 → 48 tanh → 1`, 1,441 params):** 4-player / zero-sum 2P state-value critic trained on all 4 seats at every turn.
   - **Max$^n$ / 2P PUCT MCTS (`MCTSAgent`):** Progressive widening (`top_k = 14`) guided by `PolicyNet` priors and instant `ValueNet` leaf evaluation.
-- **[src/train_rl.cpp](src/train_rl.cpp)** — 4-thread parallel pure self-play + historical-league PPO-clip (`GAE-λ`) + Stage-2 MCTS Expert Iteration trainer and held-out benchmark suite (never trains against `Phase Tactician`).
+- **[src/train_rl.cpp](src/train_rl.cpp)** — 4-thread parallel pure self-play + historical-league PPO-clip (`GAE-λ`) + Stage-2 MCTS Expert Iteration trainer and benchmark suite with 95% CIs; checkpoints are selected only against `Corner Builder` + `Center Rush`, while `Phase Tactician`, `Aggressive Blocker` and `Big-First` are held out.
 - **[models/rl_4p_weights.txt](models/rl_4p_weights.txt)** — Pretrained `BLOKUS_RL_V2` checkpoint (`50 KB`).
 - **[src/blokus_sim.cpp](src/blokus_sim.cpp)** & **[src/piece_telemetry.cpp](src/piece_telemetry.cpp)** — Heuristic tournament suite (5 experiments + `--verify-only` engine unit assertions) and piece-level telemetry runner.
 
@@ -39,7 +39,7 @@ make build
 # Run full automated regression suite (bitboard engine, WASM coach repair/MCTS, vision CV, i18n, PWA)
 make test
 
-# Evaluate the pretrained v2 RL-MLP and RL-MCTS agents (~45 seconds)
+# Evaluate the pretrained v2 RL-MLP and RL-MCTS agents (~2 minutes)
 make eval-rl
 
 # Train a new RL agent from random weights via 4-thread self-play PPO + MCTS Expert Iteration
@@ -57,35 +57,42 @@ make telemetry
 
 ## Headline Results (`BLOKUS_RL_V2`)
 
-### 1. PUCT MCTS Hybrid vs. 3× Held-Out `Phase Tactician` (80 balanced-seat games each)
-*(Equal-strength 4-player baseline = **25.0%**; `Phase Tactician` was never seen during RL training.)*
+All win rates are shown with a **95% Wilson confidence interval**. The equal-strength baseline for a 4-player game is **25.0%**.
 
-| Matchup | RL Win % | RL Avg Score | 3× Opponents Avg Score | RL Full Clear % |
+> **Evaluation methodology.** RL training never plays *against* any heuristic bot: it uses pure self-play plus a league of its own past snapshots. Checkpoint **selection** (which snapshot gets saved) is scored only against the **selection pool**: `Corner Builder` + `Center Rush`, marked `[sel]` below. `Phase Tactician`, `Aggressive Blocker` and `Big-First` are **held out** and never influence which weights ship.
+>
+> *Caveat:* the shipped `models/rl_4p_weights.txt` was selected under an older protocol that scored checkpoints against `Phase Tactician`. Its `Phase Tactician` numbers are therefore slightly optimistic. A clean retrain under the current protocol (`make train-rl`) scored **27.1% [21.4, 33.6]** vs. 3× Phase Tactician (MLP) and **40.7–41.9%** with MCTS. That is statistically indistinguishable from the shipped checkpoint, so the checkpoint was kept.
+>
+> The evaluator schedules seeded games dynamically across 4 threads, so repeated runs vary by about ±2 pp. That is well inside the CIs. Numbers below are from `make eval-rl` (~2 minutes on 4 cores).
+
+### 1. PUCT MCTS Hybrid vs. Held-Out Opponents (160 balanced-seat games each)
+
+| Matchup | RL Win % [95% CI] | RL Avg Score | 3× Opponents Avg Score | RL Full Clear % |
 |---|---:|---:|---:|---:|
-| **RL-MCTS (128 sims)** vs. 3× Phase Tactician | **46.9%** | **−11.9** | −15.8 | 1.2% |
-| **RL-MCTS (64 sims)** vs. 3× Phase Tactician | **41.2%** | **−11.3** | −14.7 | **3.8%** |
-| **RL-MCTS (96 sims)** vs. 3× RL-MLP | **40.6%** | **−10.1** | −13.6 | **3.8%** |
+| **RL-MCTS (128 sims)** vs. 3× Phase Tactician | **46.5%** [38.9, 54.2] | **−10.4** | −15.3 | 4.4% |
+| **RL-MCTS (64 sims)** vs. 3× Phase Tactician | **40.7%** [33.4, 48.5] | **−10.9** | −15.0 | 5.0% |
+| **RL-MCTS (96 sims)** vs. 3× RL-MLP | **45.9%** [38.4, 53.7] | **−8.2** | −14.1 | **8.1%** |
 
 ### 2. Pure 1-Ply `RL-MLP` (0 search sims) — 1-vs-3 Invasions (200 balanced-seat games each)
 
-| Matchup | RL-MLP Win % | RL-MLP Score | 3× Opponents Score | Full Clear % |
+| Matchup | RL-MLP Win % [95% CI] | RL-MLP Score | 3× Opponents Score | Full Clear % |
 |---|---:|---:|---:|---:|
-| **RL-MLP** vs. 3× Big-First | **92.0%** | **+3.5** | −22.4 | **38.5%** |
-| **RL-MLP** vs. 3× Aggressive Blocker | **74.5%** | **−4.7** | −21.9 | **22.5%** |
-| **RL-MLP** vs. 3× Center Rush | **72.5%** | **−2.3** | −17.3 | **21.0%** |
-| **RL-MLP** vs. 3× Corner Builder | **58.9%** | **−3.8** | −13.7 | **17.5%** |
-| **RL-MLP** vs. 3× Phase Tactician | **29.4%** | **−13.2** | −15.4 | 2.0% |
+| **RL-MLP** vs. 3× Big-First | **93.8%** [89.5, 96.3] | **+3.9** | −22.4 | **40.5%** |
+| **RL-MLP** vs. 3× Aggressive Blocker | **72.2%** [65.7, 78.0] | **−5.7** | −22.0 | **18.5%** |
+| **RL-MLP** vs. 3× Center Rush `[sel]` | **73.2%** [66.6, 78.8] | **−2.5** | −17.3 | **21.0%** |
+| **RL-MLP** vs. 3× Corner Builder `[sel]` | **55.8%** [48.9, 62.5] | **−3.7** | −13.6 | **19.5%** |
+| **RL-MLP** vs. 3× Phase Tactician | **32.8%** [26.7, 39.6] | **−13.5** | −15.1 | 1.5% |
 
 ### 3. Balanced 4-Player Tournament (720 games, 480 per strategy)
 
-| Strategy | Win % | Avg Score | Avg Rem. Squares | Full Clear % | +20 (1×1 Last) % |
+| Strategy | Win % [95% CI] | Avg Score | Avg Rem. Squares | Full Clear % | +20 (1×1 Last) % |
 |---|---:|---:|---:|---:|---:|
-| **RL-MLP (Self-Play v2, 0 search)** | **57.8%** | **−5.1** | **8.4** | **17.9%** | **12.5%** |
-| **Phase Tactician** | 44.3% | −9.2 | 10.7 | 7.9% | 5.8% |
-| **Corner Builder** | 20.1% | −14.2 | 14.6 | 2.1% | 1.2% |
-| **Center Rush** | 14.0% | −17.5 | 17.7 | 1.0% | 0.8% |
-| **Aggressive Blocker** | 10.2% | −20.6 | 20.6 | 0.2% | 0.2% |
-| **Big-First** | 3.6% | −25.1 | 25.1 | 0.2% | 0.2% |
+| **RL-MLP (Self-Play v2, 0 search)** | **60.1%** [55.7, 64.4] | **−5.4** | **8.5** | **16.9%** | **12.5%** |
+| **Phase Tactician** | 48.9% [44.4, 53.3] | −8.6 | 10.1 | 8.1% | 5.4% |
+| **Corner Builder** | 14.8% [11.9, 18.2] | −15.5 | 15.5 | 0.2% | 0.2% |
+| **Center Rush** | 11.7% [9.1, 14.8] | −17.7 | 18.0 | 1.5% | 0.8% |
+| **Aggressive Blocker** | 10.8% [8.4, 13.9] | −20.1 | 20.2 | 0.8% | 0.8% |
+| **Big-First** | 3.8% [2.4, 5.8] | −24.5 | 24.5 | 0.0% | 0.0% |
 
 ## License & Attribution
 
