@@ -759,25 +759,9 @@ struct MCTSAgent {
         return model.value.eval_all_players(st);
     }
 
-    // Runs PUCT MCTS from pre-scored root candidates and returns results sorted by visits (tie-broken by Q).
-    // Optionally blends Dirichlet-like Gamma noise into root priors for Expert Iteration exploration.
-    std::vector<MCTSRootResult> search_from_candidates(
-        const GameState& root_state, int p, MoveGen& mg,
-        const std::vector<ScoredCandidate>& root_candidates,
-        std::mt19937_64* rng = nullptr, bool add_root_noise = false) const {
-        if (root_candidates.empty()) return {};
-        if (root_candidates.size() == 1 || num_sims <= 0) {
-            std::vector<MCTSRootResult> out;
-            out.reserve(root_candidates.size());
-            for (const auto& c : root_candidates) {
-                out.push_back({c.move_id, root_candidates.size() == 1 ? 1 : 0, c.logit, c.prior});
-            }
-            return out;
-        }
-
-        GameState st0 = root_state;
-        st0.current_player = p;
-
+    // Builds a search root from pre-scored candidates (optionally with Dirichlet-like root noise)
+    std::unique_ptr<MCTSNode> make_root(int p, const std::vector<ScoredCandidate>& root_candidates,
+                                        std::mt19937_64* rng = nullptr, bool add_root_noise = false) const {
         auto root = std::make_unique<MCTSNode>();
         root->player_to_move = p;
         root->expanded = true;
@@ -803,15 +787,20 @@ struct MCTSAgent {
                 }
             }
         }
+        return root;
+    }
 
+    // Runs `n` further PUCT simulations on an existing tree. Deterministic (no RNG), so running
+    // N sims in several slices produces exactly the same tree as running N sims at once.
+    void run_sims(MCTSNode* root, const GameState& st0, MoveGen& mg, int n) const {
         std::vector<MCTSNode*> path;
         path.reserve(64);
         std::vector<int> sim_legal;
         sim_legal.reserve(1024);
 
-        for (int sim = 0; sim < num_sims; ++sim) {
+        for (int sim = 0; sim < n; ++sim) {
             GameState sim_st = st0;
-            MCTSNode* cur = root.get();
+            MCTSNode* cur = root;
             path.clear();
             path.push_back(cur);
 
@@ -845,27 +834,54 @@ struct MCTSAgent {
                 leaf_vals = expand_and_eval(cur, sim_st, mg, sim_legal);
             }
 
-            for (MCTSNode* n : path) {
-                n->visits++;
-                for (int k = 0; k < 4; ++k) n->value_sum[k] += leaf_vals[k];
+            for (MCTSNode* nd : path) {
+                nd->visits++;
+                for (int k = 0; k < 4; ++k) nd->value_sum[k] += leaf_vals[k];
             }
         }
+    }
 
-        std::sort(root->children.begin(), root->children.end(),
-                  [&](const std::unique_ptr<MCTSNode>& a, const std::unique_ptr<MCTSNode>& b) {
-                      if (a->visits != b->visits) return a->visits > b->visits;
-                      double qa = a->visits ? (a->value_sum[p] / a->visits) : -1e9;
-                      double qb = b->visits ? (b->value_sum[p] / b->visits) : -1e9;
-                      return qa > qb;
-                  });
-
+    // Root children sorted by visits (tie-broken by Q for player p); does not mutate the tree
+    std::vector<MCTSRootResult> root_results(const MCTSNode* root, int p) const {
+        std::vector<const MCTSNode*> kids;
+        kids.reserve(root->children.size());
+        for (const auto& ch : root->children) kids.push_back(ch.get());
+        std::sort(kids.begin(), kids.end(), [&](const MCTSNode* a, const MCTSNode* b) {
+            if (a->visits != b->visits) return a->visits > b->visits;
+            double qa = a->visits ? (a->value_sum[p] / a->visits) : -1e9;
+            double qb = b->visits ? (b->value_sum[p] / b->visits) : -1e9;
+            return qa > qb;
+        });
         std::vector<MCTSRootResult> out;
-        out.reserve(root->children.size());
-        for (const auto& ch : root->children) {
+        out.reserve(kids.size());
+        for (const MCTSNode* ch : kids) {
             double q = ch->visits ? (ch->value_sum[p] / ch->visits) : 0.0;
             out.push_back({ch->move_id, ch->visits, q, ch->prior});
         }
         return out;
+    }
+
+    // Runs PUCT MCTS from pre-scored root candidates and returns results sorted by visits (tie-broken by Q).
+    // Optionally blends Dirichlet-like Gamma noise into root priors for Expert Iteration exploration.
+    std::vector<MCTSRootResult> search_from_candidates(
+        const GameState& root_state, int p, MoveGen& mg,
+        const std::vector<ScoredCandidate>& root_candidates,
+        std::mt19937_64* rng = nullptr, bool add_root_noise = false) const {
+        if (root_candidates.empty()) return {};
+        if (root_candidates.size() == 1 || num_sims <= 0) {
+            std::vector<MCTSRootResult> out;
+            out.reserve(root_candidates.size());
+            for (const auto& c : root_candidates) {
+                out.push_back({c.move_id, root_candidates.size() == 1 ? 1 : 0, c.logit, c.prior});
+            }
+            return out;
+        }
+
+        GameState st0 = root_state;
+        st0.current_player = p;
+        auto root = make_root(p, root_candidates, rng, add_root_noise);
+        run_sims(root.get(), st0, mg, num_sims);
+        return root_results(root.get(), p);
     }
 
     // Runs MCTS from root_state and returns (move_id, visits) sorted by visits descending.

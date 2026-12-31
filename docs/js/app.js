@@ -528,7 +528,13 @@ const coach = new CoachClient({
     syncUndoButton();
     requestAnalysis(true);
   },
-  onResult: (_reqId, data, ctx) => {
+  onResult: (_reqId, data, ctx, meta = { update: false, final: true }) => {
+    if (meta.update) {
+      // Anytime-search refinement of the same board: keep tracker state, toasts and the chosen tab
+      state.analysis = data;
+      updateSuggestionUI();
+      return;
+    }
     const moveShown = reconcileTracker(data, ctx);
     state.analysis = data;
     state.selectedRank = 0;
@@ -538,7 +544,7 @@ const coach = new CoachClient({
       for (const rp of data.repairs) {
         state.repairedMap.set(rp.r * 20 + rp.c, rp.to);
       }
-      if (data.mctsSims > 0 && !state.editMode && !state.calibrating) {
+      if ((data.mctsSims > 0 || data.targetSims > 0) && !state.editMode && !state.calibrating) {
         showToast(t().toastRepaired(data.repairs.length), false, 3000);
       }
     }
@@ -666,6 +672,7 @@ function setEditMode(enabled) {
   dom.btnEdit.classList.toggle('is-active', enabled);
   dom.btnEdit.setAttribute('aria-pressed', enabled ? 'true' : 'false');
   if (enabled) {
+    coach.cancel(); // the board is about to change: drop any in-flight deep search
     setBrushColor(state.activePlayer + 1);
     if (state.sourceMode === 'camera' && !state.isFrozen) freezeCameraFrame();
     showToast(t().toastEditOn, false, 3000);

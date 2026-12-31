@@ -638,25 +638,46 @@ WASM_EXPORT int get_piece_catalog() {
     return (int)g_result_json.size();
 }
 
-// Main coach API:
-// active_player: 0=Blue, 1=Yellow, 2=Red, 3=Green
-// mcts_sims: 0 = instant RL-MLP, >0 = Max^n / 2P PUCT MCTS simulations
-// override_rem_mask: -1 to use auto-detected remaining mask, else 21-bit bitmask for active_player
-// start_corner_override: -1 for auto corner, or 0..3 for specific board corner on turn 0
-// two_player_mode: 0 = 4-player FFA, 1 = 2-player Classic (Blue+Red vs Yellow+Green)
-WASM_EXPORT int analyze_board(int active_player, int mcts_sims, int override_rem_mask,
-                              int start_corner_override, int two_player_mode) {
-    init_engine();
-    if (active_player < 0 || active_player > 3) active_player = 0;
+// Everything derived from one scanned board that both the one-shot and the anytime search need
+struct AnalysisSession {
+    bool active = false;
+    bool is_2p = false;
+    int player = 0;
+    InferredBoard inf;
+    GameState st;
+    TurnContext ctx;
+    size_t legal_count = 0;
+    std::vector<ScoredCandidate> cands;
+    std::unique_ptr<MCTSNode> root;  // non-null only when a multi-candidate search is possible
+    GameState search_st;             // st with current_player = player
+    int sims_done = 0;
+};
 
-    bool is_2p = (two_player_mode != 0);
+static AnalysisSession g_session;
+
+struct RankedMove {
+    int pl_id;
+    double score;
+    int visits;
+    double confidence;
+};
+
+// Repair + parse the scanned grid, apply hand overrides, generate legal moves and policy priors
+static void prepare_session(AnalysisSession& s, int active_player, int override_rem_mask,
+                            int start_corner_override, int two_player_mode) {
+    if (active_player < 0 || active_player > 3) active_player = 0;
+    s = AnalysisSession{};
+    s.player = active_player;
+    s.is_2p = (two_player_mode != 0);
+
     uint8_t work_grid[NUM_CELLS];
     std::memcpy(work_grid, g_grid, NUM_CELLS);
     auto repairs = repair_grid_with_rules(work_grid, g_probs, active_player, override_rem_mask);
 
-    InferredBoard inf = parse_grid_to_state(work_grid, is_2p);
-    inf.repairs = std::move(repairs);
-    GameState st = inf.state;
+    s.inf = parse_grid_to_state(work_grid, s.is_2p);
+    s.inf.repairs = std::move(repairs);
+    GameState& st = s.st;
+    st = s.inf.state;
 
     if (override_rem_mask >= 0) {
         st.remaining_mask[active_player] = (uint32_t)override_rem_mask & ((1U << NUM_PIECES) - 1U);
@@ -702,41 +723,63 @@ WASM_EXPORT int analyze_board(int active_player, int mcts_sims, int override_rem
         g_mg->generate(st, active_player, legal);
     }
 
-    struct RankedMove {
-        int pl_id;
-        double score;
-        int visits;
-        double confidence;
-    };
-    std::vector<RankedMove> top_moves;
-    TurnContext ctx = build_turn_context(st, active_player);
-
+    s.legal_count = legal.size();
+    s.ctx = build_turn_context(st, active_player);
     if (!legal.empty()) {
-        MCTSAgent mcts(g_model, std::max(0, mcts_sims), 14, 1.35);
-        auto cands = mcts.score_candidates(st, active_player, legal, ctx);
-
-        if (mcts_sims > 0 && cands.size() > 1) {
-            auto results = mcts.search_from_candidates(st, active_player, *g_mg, cands, nullptr, false);
-            size_t out_n = std::min<size_t>(3, results.size());
-            for (size_t i = 0; i < out_n; ++i) {
-                const auto& r = results[i];
-                double conf = std::min(1.0, (double)r.visits / std::max(1, mcts_sims));
-                top_moves.push_back({r.move_id, r.q_value, r.visits, conf});
-            }
-        } else {
-            size_t out_n = std::min<size_t>(3, cands.size());
-            for (size_t i = 0; i < out_n; ++i) {
-                top_moves.push_back({cands[i].move_id, cands[i].logit, 0, cands[i].prior});
-            }
-        }
+        MCTSAgent agent(g_model, 0, 14, 1.35);
+        s.cands = agent.score_candidates(st, active_player, legal, s.ctx);
     }
+}
 
-    // Serialize compact JSON response
+static std::vector<RankedMove> session_policy_moves(const AnalysisSession& s) {
+    std::vector<RankedMove> out;
+    size_t out_n = std::min<size_t>(3, s.cands.size());
+    for (size_t i = 0; i < out_n; ++i) {
+        out.push_back({s.cands[i].move_id, s.cands[i].logit, 0, s.cands[i].prior});
+    }
+    return out;
+}
+
+static std::vector<RankedMove> session_search_moves(const AnalysisSession& s) {
+    MCTSAgent agent(g_model, s.sims_done, 14, 1.35);
+    auto results = agent.root_results(s.root.get(), s.player);
+    std::vector<RankedMove> out;
+    size_t out_n = std::min<size_t>(3, results.size());
+    for (size_t i = 0; i < out_n; ++i) {
+        const auto& r = results[i];
+        double conf = std::min(1.0, (double)r.visits / std::max(1, s.sims_done));
+        out.push_back({r.move_id, r.q_value, r.visits, conf});
+    }
+    return out;
+}
+
+static void session_run_sims(AnalysisSession& s, int n) {
+    if (!s.root || n <= 0) return;
+    MCTSAgent agent(g_model, n, 14, 1.35);
+    agent.run_sims(s.root.get(), s.search_st, *g_mg, n);
+    s.sims_done += n;
+}
+
+static void session_init_search(AnalysisSession& s) {
+    if (s.cands.size() <= 1) return;
+    MCTSAgent agent(g_model, 0, 14, 1.35);
+    s.search_st = s.st;
+    s.search_st.current_player = s.player;
+    s.root = agent.make_root(s.player, s.cands, nullptr, false);
+    s.sims_done = 0;
+}
+
+// Serialize compact JSON response into g_result_json
+static int write_session_json(const AnalysisSession& s, const std::vector<RankedMove>& top_moves,
+                              int mcts_sims, bool searching) {
+    const GameState& st = s.st;
+    const int active_player = s.player;
     std::ostringstream ss;
     ss << "{";
-    ss << "\"legalCount\":" << legal.size() << ",";
+    ss << "\"legalCount\":" << s.legal_count << ",";
     ss << "\"mctsSims\":" << mcts_sims << ",";
-    ss << "\"twoPlayerMode\":" << (is_2p ? "true" : "false") << ",";
+    ss << "\"searching\":" << (searching ? "true" : "false") << ",";
+    ss << "\"twoPlayerMode\":" << (s.is_2p ? "true" : "false") << ",";
     ss << "\"startCorners\":[" << st.start_corner_idx[0] << "," << st.start_corner_idx[1] << ","
        << st.start_corner_idx[2] << "," << st.start_corner_idx[3] << "],";
     ss << "\"turnOrder\":[" << st.next_player[0] << "," << st.next_player[1] << ","
@@ -745,21 +788,21 @@ WASM_EXPORT int analyze_board(int active_player, int mcts_sims, int override_rem
        << st.remaining_mask[2] << "," << st.remaining_mask[3] << "],";
     ss << "\"remSquares\":[" << st.remaining_squares[0] << "," << st.remaining_squares[1] << ","
        << st.remaining_squares[2] << "," << st.remaining_squares[3] << "],";
-    ss << "\"ownCorners\":" << ctx.corner_cnt[active_player] << ",";
+    ss << "\"ownCorners\":" << s.ctx.corner_cnt[active_player] << ",";
 
     ss << "\"repairs\":[";
-    for (size_t i = 0; i < inf.repairs.size(); ++i) {
+    for (size_t i = 0; i < s.inf.repairs.size(); ++i) {
         if (i) ss << ",";
-        const auto& rp = inf.repairs[i];
+        const auto& rp = s.inf.repairs[i];
         ss << "{\"r\":" << rp.r << ",\"c\":" << rp.c
            << ",\"from\":" << rp.from_cls << ",\"to\":" << rp.to_cls << "}";
     }
     ss << "],";
 
     ss << "\"anomalies\":[";
-    for (size_t i = 0; i < inf.anomalies.size(); ++i) {
+    for (size_t i = 0; i < s.inf.anomalies.size(); ++i) {
         if (i) ss << ",";
-        const auto& a = inf.anomalies[i];
+        const auto& a = s.inf.anomalies[i];
         ss << "{\"colorId\":" << a.color_id << ",\"reason\":";
         write_coded(ss, a.reason);
         ss << ",\"cells\":[";
@@ -776,7 +819,7 @@ WASM_EXPORT int analyze_board(int active_player, int mcts_sims, int override_rem
         if (i) ss << ",";
         const auto& rm = top_moves[i];
         const Placement& pl = ENGINE.placements[rm.pl_id];
-        auto reasons = explain_move(st, active_player, rm.pl_id, ctx);
+        auto reasons = explain_move(st, active_player, rm.pl_id, s.ctx);
 
         ss << "{\"rank\":" << (i + 1)
            << ",\"pieceId\":" << (int)pl.piece_id
@@ -802,6 +845,52 @@ WASM_EXPORT int analyze_board(int active_player, int mcts_sims, int override_rem
 
     g_result_json = ss.str();
     return (int)g_result_json.size();
+}
+
+// Main coach API (one-shot):
+// active_player: 0=Blue, 1=Yellow, 2=Red, 3=Green
+// mcts_sims: 0 = instant RL-MLP, >0 = Max^n / 2P PUCT MCTS simulations
+// override_rem_mask: -1 to use auto-detected remaining mask, else 21-bit bitmask for active_player
+// start_corner_override: -1 for auto corner, or 0..3 for specific board corner on turn 0
+// two_player_mode: 0 = 4-player FFA, 1 = 2-player Classic (Blue+Red vs Yellow+Green)
+WASM_EXPORT int analyze_board(int active_player, int mcts_sims, int override_rem_mask,
+                              int start_corner_override, int two_player_mode) {
+    init_engine();
+    AnalysisSession s;
+    prepare_session(s, active_player, override_rem_mask, start_corner_override, two_player_mode);
+    if (mcts_sims > 0 && s.cands.size() > 1) {
+        session_init_search(s);
+        session_run_sims(s, mcts_sims);
+        return write_session_json(s, session_search_moves(s), mcts_sims, false);
+    }
+    return write_session_json(s, session_policy_moves(s), mcts_sims, false);
+}
+
+// Anytime (time-sliced) search API used by the Web Worker for progressive refinement:
+//   search_start(...)  -> parses the board, writes the instant RL-MLP result (mctsSims 0) and
+//                         keeps a PUCT tree alive. Returns JSON length.
+//   search_step(n)     -> runs n more simulations and writes the refined result (mctsSims = total
+//                         sims so far). Returns the total, or -1 if no search is active / possible.
+//   search_stop()      -> frees the tree.
+// Results after k slices totalling N sims are identical to analyze_board(..., N, ...).
+WASM_EXPORT int search_start(int active_player, int override_rem_mask,
+                             int start_corner_override, int two_player_mode) {
+    init_engine();
+    prepare_session(g_session, active_player, override_rem_mask, start_corner_override, two_player_mode);
+    session_init_search(g_session);
+    g_session.active = true;
+    return write_session_json(g_session, session_policy_moves(g_session), 0, g_session.root != nullptr);
+}
+
+WASM_EXPORT int search_step(int n_sims) {
+    if (!g_session.active || !g_session.root) return -1;
+    session_run_sims(g_session, std::max(1, n_sims));
+    write_session_json(g_session, session_search_moves(g_session), g_session.sims_done, true);
+    return g_session.sims_done;
+}
+
+WASM_EXPORT void search_stop() {
+    g_session = AnalysisSession{};
 }
 
 WASM_EXPORT uint8_t* get_prev_ptr() {

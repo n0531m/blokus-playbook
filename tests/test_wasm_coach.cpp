@@ -15,6 +15,14 @@ int analyze_board(int active_player, int mcts_sims, int override_rem_mask,
                   int start_corner_override, int two_player_mode);
 uint8_t* get_prev_ptr();
 int analyze_transition(int two_player_mode);
+int search_start(int active_player, int override_rem_mask, int start_corner_override, int two_player_mode);
+int search_step(int n_sims);
+void search_stop();
+}
+
+static std::string moves_part(const std::string& json) {
+    auto pos = json.find("\"moves\":");
+    return pos == std::string::npos ? std::string() : json.substr(pos);
 }
 
 // Run analyze_transition(prev -> cur) and return JSON
@@ -77,6 +85,27 @@ int main() {
     expect_contains(two_p_json, "\"twoPlayerMode\":true", "2P mode flag");
     expect_contains(two_p_json, "\"rank\":1", "2P mode rank 1");
     std::cout << "[TEST] 2-Player Classic MCTS mode check passed.\n";
+
+    // 3b. Anytime search: 1-ply result first, then 3 slices of 32 sims == one-shot 96 sims
+    load_demo_board();
+    analyze_board(0, 96, -1, -1, 0);
+    std::string oneshot(get_result_ptr());
+    search_start(0, -1, -1, 0);
+    std::string first(get_result_ptr());
+    expect_contains(first, "\"mctsSims\":0,\"searching\":true", "search_start instant result");
+    analyze_board(0, 0, -1, -1, 0); // an interleaved one-shot call must not disturb the live search
+    assert(search_step(32) == 32);
+    expect_contains(std::string(get_result_ptr()), "\"mctsSims\":32,\"searching\":true", "slice 1");
+    assert(search_step(32) == 64);
+    assert(search_step(32) == 96);
+    std::string sliced(get_result_ptr());
+    if (moves_part(sliced) != moves_part(oneshot)) {
+        std::cerr << "[FAIL] sliced search differs from one-shot\n" << sliced << "\n" << oneshot << "\n";
+        std::abort();
+    }
+    search_stop();
+    assert(search_step(8) == -1);
+    std::cout << "[TEST] Anytime sliced MCTS == one-shot MCTS (96 sims) check passed.\n";
 
     // 4. Rotated physical board corner & clockwise turn-order inference (Blue=BL(3), Yellow=TL(0), Red=TR(1), Green=BR(2))
     std::memset(grid, 0, 400);

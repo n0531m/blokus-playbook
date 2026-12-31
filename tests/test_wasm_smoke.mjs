@@ -24,6 +24,8 @@ const wasm = await createBlokusCoach({
 const REQUIRED_EXPORTS = [
   '_init_engine', '_get_grid_ptr', '_get_probs_ptr', '_get_result_ptr',
   '_load_demo_board', '_get_piece_catalog', '_analyze_board',
+  '_get_prev_ptr', '_analyze_transition',
+  '_search_start', '_search_step', '_search_stop',
 ];
 for (const fn of REQUIRED_EXPORTS) {
   assert.equal(typeof wasm[fn], 'function', `Missing WASM export ${fn}`);
@@ -66,4 +68,52 @@ for (const sims of [0, 24]) {
   }
 }
 
-console.log('[PASS] Shipped WASM coach smoke test passed (exports, catalog, demo analysis).');
+// ---- Anytime / cancellable search (#26) ----
+const { initCoachModule, runProgressiveSearch } = await import(
+  pathToFileURL(path.join(repoRoot, 'docs/js/coach_core.js')).href);
+const { ptrs } = initCoachModule(wasm);
+wasm._load_demo_board();
+const demo = new Uint8Array(wasm.HEAPU8.subarray(ptrs.grid, ptrs.grid + 400));
+const yieldFn = () => new Promise((r) => setImmediate(r));
+const strip = (res) => res.moves.map((m) => `${m.piece}|${JSON.stringify(m.cells)}`);
+
+for (const player of [0, 2]) {
+  const oneShot = analyze(player, 96);
+  wasm.HEAPU8.set(demo, ptrs.grid);
+  const updates = [];
+  await runProgressiveSearch(wasm, ptrs, { grid: demo, activePlayer: player, mctsSims: 96 }, {
+    onUpdate: (d, final) => updates.push({ d, final }),
+    isStale: () => false,
+    yieldFn,
+    sliceMs: 1, // force many small slices
+  });
+  assert.ok(updates.length >= 3, `Expected several progressive updates, got ${updates.length}`);
+  assert.equal(updates[0].d.mctsSims, 0, 'First update must be the instant (0-sim) result');
+  assert.equal(updates[0].final, false);
+  for (let i = 1; i < updates.length; i++) {
+    assert.ok(updates[i].d.mctsSims > updates[i - 1].d.mctsSims, 'Sim count must increase');
+  }
+  const last = updates[updates.length - 1];
+  assert.equal(last.final, true, 'Last update must be final');
+  assert.equal(updates.filter((u) => u.final).length, 1, 'Exactly one final update');
+  assert.equal(last.d.mctsSims, 96);
+  assert.equal(last.d.searching, false);
+  assert.deepEqual(strip(last.d), strip(oneShot), 'Sliced search must equal one-shot 96-sim analysis');
+  assert.equal(wasm._search_step(4), -1, 'Session must be closed after the final update');
+}
+
+// A stale request must abort without emitting a final update.
+{
+  let calls = 0;
+  const updates = [];
+  await runProgressiveSearch(wasm, ptrs, { grid: demo, activePlayer: 1, mctsSims: 96 }, {
+    onUpdate: (d, final) => updates.push({ d, final }),
+    isStale: () => ++calls > 2,
+    yieldFn,
+    sliceMs: 1,
+  });
+  assert.ok(updates.length >= 1 && updates.every((u) => !u.final), 'Stale search must not emit a final update');
+  wasm._search_stop();
+}
+
+console.log('[PASS] Shipped WASM coach smoke test passed (exports, catalog, demo analysis, anytime search).');

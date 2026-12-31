@@ -1,6 +1,6 @@
 // Non-blocking Web Worker + main-thread fallback client for the compiled Blokus WASM coach
 import createBlokusCoach from '../wasm/blokus_coach.mjs';
-import { initCoachModule, readDemoGrid, runAnalyze } from './coach_core.js';
+import { initCoachModule, readDemoGrid, runAnalyze, runProgressiveSearch } from './coach_core.js';
 
 export class CoachClient {
   constructor({ onReady, onDemo, onResult, onError }) {
@@ -47,8 +47,8 @@ export class CoachClient {
       this.onDemo?.(new Uint8Array(msg.grid));
     } else if (msg.type === 'result') {
       if (msg.requestId !== this.latestRequestId) return;
-      this.busy = false;
-      this.onResult?.(msg.requestId, msg.data, this.latestContext);
+      if (msg.final !== false) this.busy = false;
+      this.onResult?.(msg.requestId, msg.data, this.latestContext, { update: !!msg.update, final: msg.final !== false });
     } else if (msg.type === 'error') {
       if (msg.requestId === this.latestRequestId) this.busy = false;
       this.onError?.(msg.message);
@@ -112,8 +112,29 @@ export class CoachClient {
     }
 
     if (!this.mainWasm) return null;
+    if (mctsSims > 0) {
+      // Main-thread fallback: same progressive search, yielding to the UI between slices
+      let first = true;
+      runProgressiveSearch(this.mainWasm, this.mainPtrs, payload, {
+        yieldFn: () => new Promise((r) => setTimeout(r, 0)),
+        isStale: () => this.latestRequestId !== reqId,
+        sliceMs: 24,
+        onUpdate: (data, final) => {
+          this.onResult?.(reqId, data, context, { update: !first, final });
+          first = false;
+        },
+      }).catch((err) => this.onError?.(err?.message || String(err)));
+      return reqId;
+    }
     const data = runAnalyze(this.mainWasm, this.mainPtrs, payload);
-    this.onResult?.(reqId, data, context);
+    this.onResult?.(reqId, data, context, { update: false, final: true });
     return reqId;
+  }
+
+  /** Stop any in-flight deep search (e.g. the board changed) without starting a new one. */
+  cancel() {
+    const reqId = ++this.latestRequestId;
+    this.busy = false;
+    if (this.worker) this.worker.postMessage({ type: 'cancel', requestId: reqId });
   }
 }

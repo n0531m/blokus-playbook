@@ -86,9 +86,14 @@ export function renderSuggestionCard({ state, tr, colorName, dom }) {
   const mv = data.moves[idx];
 
   dom.moveTitleEl.textContent = tr.moveTitle(mv.pieceName, mv.size);
-  dom.moveEngineTagEl.textContent = data.mctsSims > 0
-    ? tr.engineMcts(data.mctsSims, data.elapsedMs)
-    : tr.engineMlp(data.elapsedMs);
+  if (data.searching) {
+    dom.moveEngineTagEl.textContent = tr.engineMctsProgress(data.mctsSims, data.targetSims);
+  } else {
+    dom.moveEngineTagEl.textContent = data.mctsSims > 0
+      ? tr.engineMcts(data.mctsSims, data.elapsedMs)
+      : tr.engineMlp(data.elapsedMs);
+  }
+  dom.moveEngineTagEl.classList.toggle('is-searching', !!data.searching);
 
   const translatedReasons = mv.reasons.map((r) => translateReason(r, state.lang));
   dom.moveReasonsEl.textContent = translatedReasons.join(' · ');

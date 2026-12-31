@@ -926,3 +926,16 @@ input[type="range"] {
   margin-left: auto;
   margin-right: 8px;
 }
+
+/* Anytime search in progress: gentle pulse on the engine tag while results refine */
+.mono-tag.is-searching {
+  animation: search-pulse 1.1s ease-in-out infinite;
+}
+
+@keyframes search-pulse {
+  50% { opacity: 0.55; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mono-tag.is-searching { animation: none; }
+}
