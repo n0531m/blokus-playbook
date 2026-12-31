@@ -493,6 +493,146 @@ function extractQuadFromMask(mask, gw, gh, stride, width, height, imageData) {
   }));
 }
 
+// ---- Bright-distractor suppression (#27) --------------------------------------------------
+// Glare streaks, lamp reflections, white paper or a light-coloured table next to the tray pass
+// the "white & unsaturated" test and merge into the board silhouette, dragging corners outward.
+// The board is isolated before quad fitting by (1) filling enclosed holes (pieces, grooves),
+// (2) a morphological opening that cuts thin streaks and narrow gaps to neighbouring objects,
+// (3) keeping the most board-like component, and (4) dropping mask pixels whose chroma differs
+// from the tray's own plastic (warm glare on wood stays warm; the tray is neutral to the camera).
+
+// Square (Chebyshev) erosion or dilation by radius r via separable running sums (O(n), any r);
+// pixels outside the image are ignored
+function morphSquare(src, gw, gh, r, erode) {
+  const tmp = new Uint8Array(src.length);
+  const out = new Uint8Array(src.length);
+  for (let y = 0; y < gh; y++) {
+    const row = y * gw;
+    let sum = 0;
+    for (let x = 0; x < r && x < gw; x++) sum += src[row + x];
+    for (let x = 0; x < gw; x++) {
+      if (x + r < gw) sum += src[row + x + r];
+      if (x > r) sum -= src[row + x - r - 1];
+      const win = (x + r < gw ? x + r : gw - 1) - (x > r ? x - r : 0) + 1;
+      tmp[row + x] = erode ? (sum === win ? 1 : 0) : (sum > 0 ? 1 : 0);
+    }
+  }
+  for (let x = 0; x < gw; x++) {
+    let sum = 0;
+    for (let y = 0; y < r && y < gh; y++) sum += tmp[y * gw + x];
+    for (let y = 0; y < gh; y++) {
+      if (y + r < gh) sum += tmp[(y + r) * gw + x];
+      if (y > r) sum -= tmp[(y - r - 1) * gw + x];
+      const win = (y + r < gh ? y + r : gh - 1) - (y > r ? y - r : 0) + 1;
+      out[y * gw + x] = erode ? (sum === win ? 1 : 0) : (sum > 0 ? 1 : 0);
+    }
+  }
+  return out;
+}
+
+// Fill background regions not connected to the image border (pieces / grooves inside the tray)
+function fillHoles(mask, gw, gh) {
+  const total = gw * gh;
+  const reached = new Uint8Array(total);
+  const queue = new Int32Array(total);
+  let qt = 0;
+  const seed = (i) => { if (!mask[i] && !reached[i]) { reached[i] = 1; queue[qt++] = i; } };
+  for (let x = 0; x < gw; x++) { seed(x); seed((gh - 1) * gw + x); }
+  for (let y = 0; y < gh; y++) { seed(y * gw); seed(y * gw + gw - 1); }
+  for (let qh = 0; qh < qt; qh++) {
+    const cur = queue[qh];
+    const x = cur % gw;
+    if (x > 0) seed(cur - 1);
+    if (x + 1 < gw) seed(cur + 1);
+    if (cur >= gw) seed(cur - gw);
+    if (cur + gw < total) seed(cur + gw);
+  }
+  const out = new Uint8Array(total);
+  for (let i = 0; i < total; i++) out[i] = mask[i] || !reached[i] ? 1 : 0;
+  return out;
+}
+
+// Opening-based isolation: returns the most board-like opened component, or null
+function isolateBoardRegion(mask, gw, gh, r) {
+  const total = gw * gh;
+  const filled = fillHoles(mask, gw, gh);
+  const eroded = morphSquare(filled, gw, gh, r, true);
+  const labels = new Int32Array(total);
+  const queue = new Int32Array(total);
+  let bestLabel = 0, bestScore = 0, bestCount = 0, next = 0;
+  for (let i = 0; i < total; i++) {
+    if (!eroded[i] || labels[i]) continue;
+    next++;
+    let qt = 0, holes = 0;
+    labels[i] = next;
+    queue[qt++] = i;
+    for (let qh = 0; qh < qt; qh++) {
+      const cur = queue[qh];
+      if (!mask[cur]) holes++;
+      const x = cur % gw;
+      if (x > 0 && eroded[cur - 1] && !labels[cur - 1]) { labels[cur - 1] = next; queue[qt++] = cur - 1; }
+      if (x + 1 < gw && eroded[cur + 1] && !labels[cur + 1]) { labels[cur + 1] = next; queue[qt++] = cur + 1; }
+      if (cur >= gw && eroded[cur - gw] && !labels[cur - gw]) { labels[cur - gw] = next; queue[qt++] = cur - gw; }
+      if (cur + gw < total && eroded[cur + gw] && !labels[cur + gw]) { labels[cur + gw] = next; queue[qt++] = cur + gw; }
+    }
+    // A Blokus tray is full of grooves and pieces; paper, glare and table highlights are not
+    const holeFrac = holes / qt;
+    const score = qt * (0.6 + Math.min(0.4, 4 * holeFrac));
+    if (score > bestScore) { bestScore = score; bestLabel = next; bestCount = qt; }
+  }
+  if (!bestLabel || bestCount < total * 0.02) return null;
+  const comp = new Uint8Array(total);
+  for (let i = 0; i < total; i++) if (labels[i] === bestLabel) comp[i] = 1;
+  return { comp, zone: morphSquare(comp, gw, gh, r, false) };
+}
+
+function suppressBrightDistractors(mask, gw, gh, chromaU, chromaV) {
+  const total = gw * gh;
+  const r = Math.max(2, Math.round(Math.max(gw, gh) / 70));
+  const iso = isolateBoardRegion(mask, gw, gh, r);
+  if (!iso) return null;
+
+  // Chroma profile of the tray plastic, sampled deep inside the isolated board
+  const core = morphSquare(iso.comp, gw, gh, 2, true);
+  let nCore = 0;
+  for (let i = 0; i < total; i++) if (core[i] && mask[i]) nCore++;
+  let refined = mask;
+  if (nCore >= 30) {
+    // Robust median / 95th-percentile spread on <= 1024 evenly subsampled core pixels
+    const step = Math.max(1, Math.floor(nCore / 1024));
+    const us = new Float32Array(Math.ceil(nCore / step)), vs = new Float32Array(us.length);
+    let n = 0, seen = 0;
+    for (let i = 0; i < total && n < us.length; i++) {
+      if (core[i] && mask[i] && (seen++ % step) === 0) { us[n] = chromaU[i]; vs[n] = chromaV[i]; n++; }
+    }
+    const mu = us.slice(0, n).sort()[n >> 1];
+    const mv = vs.slice(0, n).sort()[n >> 1];
+    const d2 = new Float32Array(n);
+    for (let k = 0; k < n; k++) { const du = us[k] - mu, dv = vs[k] - mv; d2[k] = du * du + dv * dv; }
+    const p95 = Math.sqrt(d2.sort()[Math.floor(n * 0.95)]);
+    const tol = Math.max(0.04, Math.min(0.12, p95 * 1.5));
+    const tol2 = tol * tol;
+    refined = new Uint8Array(total);
+    for (let i = 0; i < total; i++) {
+      if (!mask[i]) continue;
+      const du = chromaU[i] - mu, dv = chromaV[i] - mv;
+      if (du * du + dv * dv <= tol2) refined[i] = 1;
+    }
+  }
+  if (refined === mask) {
+    const out = new Uint8Array(total);
+    for (let i = 0; i < total; i++) out[i] = mask[i] && iso.zone[i] ? 1 : 0;
+    return out;
+  }
+  const iso2 = isolateBoardRegion(refined, gw, gh, r) || iso;
+  // Chroma taps straddling the tray edge mix in table colour, so the refined silhouette is ~1 cell
+  // too small; restore raw-mask pixels within one cell of it to keep the true rim.
+  const zone = morphSquare(iso2.zone, gw, gh, 1, false);
+  const out = new Uint8Array(total);
+  for (let i = 0; i < total; i++) out[i] = mask[i] && zone[i] ? 1 : 0;
+  return out;
+}
+
 // Auto-detect Blokus board quad at arbitrary rotation and perspective angle
 export function detectBoardQuad(imageData) {
   const { data, width, height } = imageData;
@@ -505,6 +645,10 @@ export function detectBoardQuad(imageData) {
   const whiteness = new Float32Array(total);
   const lum = new Float32Array(total);
   const satArr = new Float32Array(total);
+  // Noise-averaged chroma (2x2 taps per cell) for the tray colour-profile test
+  const chromaU = new Float32Array(total);
+  const chromaV = new Float32Array(total);
+  const half = Math.max(1, stride >> 1);
   let wSum = 0, wSumSq = 0;
   let lSum = 0, lSumSq = 0;
 
@@ -521,6 +665,15 @@ export function detectBoardQuad(imageData) {
       // Whiteness strongly separates cool white plastic from warm oak wood tables & human skin
       const wScore = l * Math.max(0, 1 - 1.35 * sat);
       const gi = y * gw + x;
+      const px2 = px + half < width ? px + half : px;
+      const py2 = py + half < height ? py + half : py;
+      const i01 = (py * width + px2) * 4, i10 = (py2 * width + px) * 4, i11 = (py2 * width + px2) * 4;
+      const ra = r + data[i01] + data[i10] + data[i11];
+      const ga = g + data[i01 + 1] + data[i10 + 1] + data[i11 + 1];
+      const ba = b + data[i01 + 2] + data[i10 + 2] + data[i11 + 2];
+      const la = (ra + ga + ba) / 3 + 32;
+      chromaU[gi] = (ra - ga) / la;
+      chromaV[gi] = (ga - ba) / la;
       whiteness[gi] = wScore;
       lum[gi] = l;
       satArr[gi] = sat;
@@ -538,6 +691,12 @@ export function detectBoardQuad(imageData) {
   if (wStd < 10 && lStd < 12) return null;
 
   const mask = new Uint8Array(total);
+  // Prefer the distractor-suppressed silhouette; fall back to the raw mask if that fails
+  const extract = (m) => {
+    const cleaned = suppressBrightDistractors(m, gw, gh, chromaU, chromaV);
+    const q = cleaned ? extractQuadFromMask(cleaned, gw, gh, stride, width, height, imageData) : null;
+    return q || extractQuadFromMask(m, gw, gh, stride, width, height, imageData);
+  };
 
   // Pass 1 (Primary): Whiteness Otsu — cleanly isolates white Blokus tray from wood, hands, & spare tiles
   if (wStd >= 10) {
@@ -546,7 +705,7 @@ export function detectBoardQuad(imageData) {
     for (let i = 0; i < total; i++) {
       if (whiteness[i] >= whiteT && satArr[i] < 0.28) mask[i] = 1;
     }
-    const q1 = extractQuadFromMask(mask, gw, gh, stride, width, height, imageData);
+    const q1 = extract(mask);
     if (q1) return q1;
   }
 
@@ -557,7 +716,7 @@ export function detectBoardQuad(imageData) {
   for (let i = 0; i < total; i++) {
     if (lum[i] >= lumT && satArr[i] < 0.36) mask[i] = 1;
   }
-  const q2 = extractQuadFromMask(mask, gw, gh, stride, width, height, imageData);
+  const q2 = extract(mask);
   if (q2) return q2;
 
   // Pass 3 (Light table fallback): strict top neutral highlights
@@ -566,7 +725,7 @@ export function detectBoardQuad(imageData) {
   for (let i = 0; i < total; i++) {
     if (lum[i] >= strictT && satArr[i] < 0.26) mask[i] = 1;
   }
-  return extractQuadFromMask(mask, gw, gh, stride, width, height, imageData);
+  return extract(mask);
 }
 
 // Smooth, jitter-free, occlusion-resistant continuous 4-corner tracker for handheld live camera AR

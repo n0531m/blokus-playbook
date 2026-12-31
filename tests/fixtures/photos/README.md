@@ -9,7 +9,7 @@
 | **Repaired** | The same, after the WASM rule-constrained repair (`analyze_board`). |
 | **EndToEnd** | Detected corners → scan → repair, compared with the labelled grid. |
 
-With no fixtures here, the benchmark prints `[SKIP]` and passes. CI always runs the synthetic `--self-test` as well.
+With no fixtures here, the benchmark prints `[SKIP]` and passes. CI always runs the synthetic `--self-test` as well: seven rendered scenes ([tests/bench/synthetic.mjs](../../bench/synthetic.mjs)) covering board glare, glare streaks crossing the table, lamp hotspots, white paper next to the board and a soft rim flare, each checked at the auto-snap (480 px) and live-tracking (320 px) resolutions.
 
 ## Adding a fixture (easiest: from the app)
 

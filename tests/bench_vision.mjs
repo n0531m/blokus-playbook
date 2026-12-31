@@ -3,7 +3,7 @@
 // (raw scan, and after the WASM rule-constrained repair) against hand-labelled fixtures.
 //
 //   node tests/bench_vision.mjs                     # all fixtures in tests/fixtures/photos/
-//   node tests/bench_vision.mjs --self-test         # synthetic perspective photo (runs in CI)
+//   node tests/bench_vision.mjs --self-test         # synthetic glare/distractor scenes (runs in CI)
 //   node tests/bench_vision.mjs --dir <path> --json report.json
 //
 // A fixture is <name>.png (or .ppm) + <name>.json:
@@ -15,9 +15,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { computeHomography, detectBoardQuad, invert3x3, projectPoint, scanBoardDetailed } from '../docs/js/vision.js';
+import { computeHomography, detectBoardQuad, scanBoardDetailed } from '../docs/js/vision.js';
 import { initCoachModule, readDemoGrid, runAnalyze } from '../docs/js/coach_core.js';
-import { decodeImageFile, decodePNG, downscale, encodePNG } from './bench/image_io.mjs';
+import { decodeImageFile, downscale } from './bench/image_io.mjs';
+import { renderScene, SYNTHETIC_SCENES } from './bench/synthetic.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
@@ -25,6 +26,7 @@ const CHARS = '.BYRG';
 const CLASS_NAMES = ['Empty', 'Blue', 'Yellow', 'Red', 'Green'];
 const SCAN_MAX_SIDE = 640;   // app: scanActiveMediaFrame samples at 640px
 const DETECT_MAX_SIDE = 480; // app: autoSnapBoardQuad samples at 480px
+const LIVE_MAX_SIDE = 320;   // app: updateLiveAutoTrack samples at 320px
 
 function parseArgs(argv) {
   const args = { dir: path.join(repoRoot, 'tests/fixtures/photos'), selfTest: false, json: null, verbose: false };
@@ -125,6 +127,11 @@ function evaluateFixture(fx, coach, totals) {
   } else {
     res.detected = false;
   }
+  const { img: liveImg, scale: liveScale } = downscale(full, LIVE_MAX_SIDE);
+  const live = detectBoardQuad(liveImg);
+  res.maxCornerErrPctLive = live && live.length === 4
+    ? (100 * Math.max(...cornerErrors(live.map((p) => ({ x: p.x / liveScale, y: p.y / liveScale })), fx.corners))) / diag
+    : null;
 
   // 2. Cell classification with labelled corners (isolates colour classification from geometry)
   const H = computeHomography(truthScan);
@@ -159,6 +166,9 @@ function evaluateFixture(fx, coach, totals) {
   const failures = [];
   if (exp.maxCornerErrPct != null && !(res.detected && res.maxCornerErrPct <= exp.maxCornerErrPct)) {
     failures.push(`corner error ${res.detected ? res.maxCornerErrPct.toFixed(2) + '%' : 'not detected'} > ${exp.maxCornerErrPct}%`);
+  }
+  if (exp.maxCornerErrPctLive != null && !(res.maxCornerErrPctLive != null && res.maxCornerErrPctLive <= exp.maxCornerErrPctLive)) {
+    failures.push(`live (320px) corner error ${res.maxCornerErrPctLive == null ? 'not detected' : res.maxCornerErrPctLive.toFixed(2) + '%'} > ${exp.maxCornerErrPctLive}%`);
   }
   if (exp.minCellAcc != null && res.cellAcc < exp.minCellAcc) failures.push(`raw cell acc ${res.cellAcc.toFixed(4)} < ${exp.minCellAcc}`);
   if (exp.minCellAccRepaired != null && res.cellAccRepaired < exp.minCellAccRepaired) {
@@ -196,56 +206,13 @@ function loadFixtures(dir) {
   return fixtures;
 }
 
-// Deterministic synthetic "photo": demo board in perspective on a wood table with uneven
-// lighting, a specular glare streak and sensor noise; round-tripped through the PNG codec.
-// tableGlare=false keeps the specular streak on the board surface (plastic); true lets it cross
-// the table too, a known hard case for detectBoardQuad (reported without expectations).
-function makeSyntheticFixture(coach, { tableGlare = false } = {}) {
+// Synthetic self-test fixtures (tests/bench/synthetic.mjs): the demo board rendered in several
+// poses with glare / bright-distractor scenes. All carry the #27 acceptance expectations.
+const SYNTH_EXPECT = { maxCornerErrPct: 2.5, maxCornerErrPctLive: 2.5, minCellAccRepaired: 0.99, minCellAccDetected: 0.97 };
+function makeSyntheticFixture(coach, scene) {
   const truth = readDemoGrid(coach.wasm, coach.ptrs);
-  const W = 800, Hh = 600;
-  const corners = [{ x: 205, y: 92 }, { x: 610, y: 118 }, { x: 668, y: 530 }, { x: 140, y: 505 }];
-  const Hm = computeHomography(corners);
-  const Hinv = invert3x3(Hm);
-  const palette = [[228, 228, 224], [30, 80, 186], [238, 196, 36], [206, 42, 48], [24, 138, 118]];
-  let seed = 12345;
-  const rand = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
-  const data = new Uint8ClampedArray(W * Hh * 4);
-  const border = 0.028; // tray rim beyond the grid, in board units
-  for (let y = 0; y < Hh; y++) {
-    for (let x = 0; x < W; x++) {
-      const uv = projectPoint(Hinv, x, y);
-      let rgb;
-      let onBoard = true;
-      if (uv.x >= 0 && uv.x < 1 && uv.y >= 0 && uv.y < 1) {
-        const c = Math.floor(uv.x * 20), r = Math.floor(uv.y * 20);
-        const fx = uv.x * 20 - c, fy = uv.y * 20 - r;
-        const groove = fx < 0.06 || fy < 0.06 || fx > 0.94 || fy > 0.94;
-        rgb = groove ? [150, 150, 148] : palette[truth[r * 20 + c]];
-      } else if (uv.x >= -border && uv.x < 1 + border && uv.y >= -border && uv.y < 1 + border) {
-        rgb = [236, 236, 232];
-      } else {
-        rgb = [150 + 12 * Math.sin(y / 9 + x / 70), 112, 76];
-        onBoard = false;
-      }
-      // Lighting falloff from the top-left, glare streak, noise
-      const light = 1.08 - 0.32 * ((x / W) * 0.6 + (y / Hh) * 0.4);
-      const glare = (!onBoard && !tableGlare) ? 0 : Math.max(0, 1 - Math.abs((x - 0.9 * y) - 160) / 22) * 0.55;
-      for (let k = 0; k < 3; k++) {
-        const v = rgb[k] * light + glare * (255 - rgb[k] * light) + (rand() - 0.5) * 18;
-        data[(y * W + x) * 4 + k] = v;
-      }
-      data[(y * W + x) * 4 + 3] = 255;
-    }
-  }
-  const img = decodePNG(encodePNG({ width: W, height: Hh, data }));
-  return {
-    name: tableGlare ? 'synthetic-table-glare (info)' : 'synthetic-perspective',
-    img,
-    corners,
-    grid: truth,
-    satThreshold: 0.28,
-    expect: tableGlare ? {} : { maxCornerErrPct: 2.5, minCellAccRepaired: 0.99, minCellAccDetected: 0.97 },
-  };
+  const { img, corners } = renderScene(truth, scene);
+  return { name: scene.name, img, corners, grid: truth, satThreshold: 0.28, expect: SYNTH_EXPECT };
 }
 
 function pct(v) { return v == null ? '   n/a' : `${(100 * v).toFixed(1).padStart(5)}%`; }
@@ -260,7 +227,7 @@ async function main() {
   const args = parseArgs(process.argv);
   const coach = await loadCoach();
   const fixtures = args.selfTest
-    ? [makeSyntheticFixture(coach), makeSyntheticFixture(coach, { tableGlare: true })] : loadFixtures(args.dir);
+    ? SYNTHETIC_SCENES.map((sc) => makeSyntheticFixture(coach, sc)) : loadFixtures(args.dir);
   if (fixtures.length === 0) {
     console.log(`[SKIP] No photo fixtures in ${path.relative(repoRoot, args.dir) || args.dir}.`);
     console.log('       Export some from the app (Settings -> Save Test Fixture); see tests/fixtures/photos/README.md.');
@@ -271,12 +238,13 @@ async function main() {
   const results = fixtures.map((fx) => evaluateFixture(fx, coach, totals));
 
   console.log(`\n=== VISION BENCHMARK (${results.length} fixture${results.length > 1 ? 's' : ''}) ===`);
-  console.log('Fixture                           Detect  MaxCorner  RawAcc  Repaired  EndToEnd  Repairs');
-  console.log('-'.repeat(92));
+  console.log('Fixture                           Detect  MaxCorner  Live320  RawAcc  Repaired  EndToEnd  Repairs');
+  console.log('-'.repeat(101));
   for (const r of results) {
     console.log(
       `${r.name.slice(0, 32).padEnd(32)}  ${(r.detected ? 'yes' : 'NO').padStart(6)}  ` +
       `${(r.detected ? r.maxCornerErrPct.toFixed(2) + '%' : 'n/a').padStart(9)}  ` +
+      `${(r.maxCornerErrPctLive != null ? r.maxCornerErrPctLive.toFixed(2) + '%' : 'n/a').padStart(7)}  ` +
       `${pct(r.cellAcc)}    ${pct(r.cellAccRepaired)}    ${pct(r.cellAccDetected)}  ${String(r.repairs).padStart(7)}`,
     );
     if (args.verbose && r.mismatches.length) {
@@ -285,7 +253,7 @@ async function main() {
   }
   const mean = (k) => results.reduce((s, r) => s + (r[k] ?? 0), 0) / results.length;
   const detRate = results.filter((r) => r.detected).length / results.length;
-  console.log('-'.repeat(92));
+  console.log('-'.repeat(101));
   console.log(`Mean: detect ${pct(detRate)}, raw ${pct(mean('cellAcc'))}, repaired ${pct(mean('cellAccRepaired'))}`);
   printConfusion('Confusion after repair', totals.confRepaired);
 
