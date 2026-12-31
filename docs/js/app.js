@@ -84,6 +84,7 @@ const dom = {
   btnShareBoard: document.getElementById('btn-share-board'),
   savedGamesList: document.getElementById('saved-games-list'),
   btnUploadFixture: document.getElementById('btn-upload-fixture'),
+  btnDeepVision: document.getElementById('btn-deep-vision'),
   piecesGridEl: document.getElementById('pieces-grid'),
   piecesSubtitleEl: document.getElementById('pieces-subtitle'),
 
@@ -611,6 +612,7 @@ const coach = new CoachClient({
     state.cloudAvailable = Boolean(available);
     if (dom.btnCloud) dom.btnCloud.hidden = !features?.auth;
     if (dom.btnUploadFixture) dom.btnUploadFixture.hidden = !features?.storage;
+    if (dom.btnDeepVision) dom.btnDeepVision.hidden = !features?.vision;
     syncDynamicLabels();
   },
 });
@@ -1522,6 +1524,76 @@ dom.btnUploadFixture?.addEventListener('click', () => {
     syncCloudUserUI(cloudAuth.user);
     showToast(t().toastFixtureUploadFailed(err?.message || String(err)), true, 4500);
   });
+});
+
+function isConvexQuad(pts) {
+  if (!Array.isArray(pts) || pts.length !== 4) return false;
+  let sign = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = pts[i], b = pts[(i + 1) % 4], c = pts[(i + 2) % 4];
+    const cr = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+    if (Math.abs(cr) < 1e-3) return false;
+    const s = Math.sign(cr);
+    if (sign === 0) sign = s;
+    else if (s !== sign) return false;
+  }
+  return true;
+}
+
+dom.btnDeepVision?.addEventListener('click', async () => {
+  dom.settingsDialog?.close();
+  if (state.sourceMode === 'demo') {
+    showToast(t().toastDeepVisionDemo, false, 3200);
+    return;
+  }
+  const sampled = drawMediaToSampleCanvas(1024);
+  if (!sampled) {
+    showToast(t().toastFixtureNoMedia, true, 3200);
+    return;
+  }
+  showToast(t().toastDeepVisionWorking, false, 15000);
+  try {
+    const imageBase64 = sampleCanvas.toDataURL('image/jpeg', 0.85);
+    const body = {
+      imageBase64,
+      hintGrid: Array.from(state.grid),
+      hintProbs: state.cellProbs ? Array.from(state.cellProbs) : null,
+      activePlayer: state.activePlayer,
+      twoPlayerMode: state.twoPlayerMode,
+    };
+    const res = await fetch('/api/vision/scan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+
+    if (Array.isArray(data.corners) && data.corners.length === 4) {
+      const { sw, sh, cover } = sampled;
+      const stagePts = data.corners.map((p) => ({
+        x: cover.ox + (p.x / 1000) * cover.drawW,
+        y: cover.oy + (p.y / 1000) * cover.drawH,
+      }));
+      if (sw > 0 && sh > 0 && isConvexQuad(stagePts)) {
+        state.quad = stagePts;
+      }
+    }
+    if (Array.isArray(data.grid) && data.grid.length === 400) {
+      state.grid = Uint8Array.from(data.grid);
+      state.cellProbs = null;
+      state.repairedMap.clear();
+      for (const rp of data.repairs || []) {
+        state.repairedMap.set(rp.r * 20 + rp.c, rp.to);
+      }
+      state.tracker.rebase(state.grid);
+      syncUndoButton();
+      requestAnalysis(true);
+    }
+    showToast(t().toastDeepVisionDone((data.repairs || []).length), false, 4000);
+  } catch (err) {
+    showToast(t().toastDeepVisionFailed(err?.message || String(err)), true, 4500);
+  }
 });
 
 window.addEventListener('resize', resizeCanvas);

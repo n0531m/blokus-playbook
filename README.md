@@ -29,6 +29,10 @@ A simulation-backed **Blokus Strategy Playbook**, a fast C++20 bitboard engine, 
 - **[src/train_rl.cpp](src/train_rl.cpp)** — 4-thread parallel pure self-play + historical-league PPO-clip (`GAE-λ`) + Stage-2 MCTS Expert Iteration trainer and benchmark suite with 95% CIs; checkpoints are selected only against `Corner Builder` + `Center Rush`, while `Phase Tactician`, `Aggressive Blocker` and `Big-First` are held out.
 - **[models/rl_4p_weights.txt](models/rl_4p_weights.txt)** — Pretrained `BLOKUS_RL_V2` checkpoint (`50 KB`).
 - **[src/blokus_sim.cpp](src/blokus_sim.cpp)** & **[src/piece_telemetry.cpp](src/piece_telemetry.cpp)** — Heuristic tournament suite (5 experiments + `--verify-only` engine unit assertions) and piece-level telemetry runner.
+- **[server/](server/)** & **[src/coach_server_worker.cpp](src/coach_server_worker.cpp)** — Hybrid **Cloud Run** backend (`asia-northeast1`, [`https://blokus-playbook-es645ldyvq-an.a.run.app`](https://blokus-playbook-es645ldyvq-an.a.run.app)):
+  - Serves `docs/` and native C++20 deep search via `POST /api/analyze` (JSON & SSE streaming up to 1,024 MCTS sims, instant local WASM first with offline fallback).
+  - Optional Google Sign-In (`GET /api/config`), Firestore Enterprise saved games (`/api/games`), shareable boards (`POST /api/shares`, `GET /api/shares/:shareId` stripping `ownerId`), and private GCS benchmark fixture uploads (`POST /api/fixtures`, pulled via [scripts/pull_fixtures.py](scripts/pull_fixtures.py)).
+  - Server-side **Deep Photo Scan** (`POST /api/vision/scan`): Vertex AI Gemini multimodal transcription fused with native C++ rule-constrained beam-search legality repair.
 
 ## Quick Start
 

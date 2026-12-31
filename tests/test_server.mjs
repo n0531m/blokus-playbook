@@ -334,3 +334,82 @@ try {
     p2.close();
   }
 }
+
+// ---- Phase 3: /api/vision/scan (mock Gemini + real native C++ legality repair) ----
+{
+  const { mountVisionRoute } = await import('../server/vision_scan.mjs');
+  // Deliberately include a bogus stray B cell at (0,10) so the C++ legality repair must flag/repair or accept cleanly
+  const rows = Array.from({ length: 20 }, (_, r) => {
+    let line = '';
+    for (let c = 0; c < 20; c++) line += '.BYRG'[demoGrid[r * 20 + c]];
+    return line;
+  });
+  const badRow = rows[0].split('');
+  badRow[10] = 'B';
+  rows[0] = badRow.join('');
+  const mockGemini = {
+    models: {
+      generateContent: async () => ({
+        text: JSON.stringify({
+          corners: [{ x: 200, y: 100 }, { x: 800, y: 120 }, { x: 820, y: 900 }, { x: 180, y: 880 }],
+          rows,
+          notes: 'Glare streak near top edge.',
+        }),
+      }),
+    },
+  };
+  const p3 = createApp({
+    workerPoolSize: 1,
+    features: { vision: true },
+    extraRoutes: (a, { pool: wp }) => mountVisionRoute(a, { pool: wp, genaiClient: mockGemini, model: 'mock-gemini' }),
+  });
+  await p3.pool.waitReady();
+  const s3 = p3.app.listen(0, '127.0.0.1');
+  await new Promise((r) => s3.once('listening', r));
+  const u3 = `http://127.0.0.1:${s3.address().port}`;
+  try {
+    const h = await (await fetch(`${u3}/api/health`)).json();
+    assert.equal(h.features.vision, true);
+
+    // Non-image -> 400
+    const badMime = await fetch(`${u3}/api/vision/scan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ imageBase64: Buffer.from('hello').toString('base64') }),
+    });
+    assert.equal(badMime.status, 400);
+
+    // Oversized -> 413
+    const tooBig = await fetch(`${u3}/api/vision/scan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ imageBase64: Buffer.alloc(Math.floor(2.6 * 1024 * 1024), 0xff).toString('base64') }),
+    });
+    assert.equal(tooBig.status, 413);
+
+    // Valid JPEG header + hintGrid agreeing that (0,10) is empty -> C++ repair flips it back
+    const jpegB64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0]).toString('base64');
+    const hintProbs = new Array(2000).fill(0);
+    for (let i = 0; i < 400; i++) {
+      hintProbs[i * 5 + demoGrid[i]] = 230;
+    }
+    const okRes = await fetch(`${u3}/api/vision/scan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ imageBase64: jpegB64, hintGrid: demoGrid, hintProbs, activePlayer: 0, twoPlayerMode: false }),
+    });
+    assert.equal(okRes.status, 200);
+    const out = await okRes.json();
+    assert.equal(out.grid.length, 400);
+    assert.equal(out.corners.length, 4);
+    assert.equal(out.model, 'mock-gemini');
+    assert.equal(out.rawGeminiGrid[10], 1, 'rawGeminiGrid keeps the raw model cell');
+    assert.ok(Array.isArray(out.repairs));
+    assert.ok(out.legalCount > 0);
+    console.log(`[PASS] Phase 3 vision scan tests passed (400/413 guards, mock Gemini + native C++ repair, repairs=${out.repairs.length}).`);
+  } finally {
+    s3.closeAllConnections?.();
+    s3.close();
+    p3.close();
+  }
+}

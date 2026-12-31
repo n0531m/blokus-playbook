@@ -144,6 +144,13 @@ export const DICT = {
     trackMotion: 'Motion · Holding AR…',
     settingControls: 'Board Controls',
     btnAutoSnap: 'Auto-Snap Board',
+    btnDeepVision: 'Deep Photo Scan (Cloud AI)',
+    toastDeepVisionDemo: 'Deep Photo Scan works on a live camera frame or uploaded photo.',
+    toastDeepVisionWorking: 'Scanning photo with Cloud AI…',
+    toastDeepVisionDone: (repairs) => (repairs > 0
+      ? `Cloud AI scan complete (${repairs} cell${repairs === 1 ? '' : 's'} repaired by rules).`
+      : 'Cloud AI scan complete.'),
+    toastDeepVisionFailed: (msg) => `Cloud AI scan failed: ${msg}`,
     btnResetQuad: 'Reset Quad',
     btnClearBoard: 'Clear Board',
     linkPlaybook: 'Read Playbook',
@@ -330,6 +337,13 @@ export const DICT = {
     trackMotion: '動き検出 · AR保持中…',
     settingControls: '盤面操作',
     btnAutoSnap: '自動で枠を合わせる',
+    btnDeepVision: '高精度写真スキャン (Cloud AI)',
+    toastDeepVisionDemo: '高精度写真スキャンはカメラ映像または写真モードで使用できます。',
+    toastDeepVisionWorking: 'Cloud AI で写真を解析中…',
+    toastDeepVisionDone: (repairs) => (repairs > 0
+      ? `Cloud AI 解析完了（ルール補正 ${repairs}マス）。`
+      : 'Cloud AI 解析完了。'),
+    toastDeepVisionFailed: (msg) => `Cloud AI 解析に失敗しました: ${msg}`,
     btnResetQuad: '枠をリセット',
     btnClearBoard: '盤面をクリア',
     linkPlaybook: '攻略ガイドを見る',

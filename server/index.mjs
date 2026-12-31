@@ -2,21 +2,24 @@
 import { createApp } from './app.mjs';
 import { initCloudServices } from './firebase.mjs';
 import { mountDataRoutes } from './routes_data.mjs';
+import { initVertexVisionClient, mountVisionRoute } from './vision_scan.mjs';
 
 const port = Number(process.env.PORT || 8080);
 const host = '0.0.0.0';
 
 const svc = initCloudServices();
+const vision = initVertexVisionClient();
 const hasAuth = Boolean(svc.auth && svc.webConfig);
 const hasStorage = Boolean(svc.db && svc.bucket);
+const hasVision = Boolean(vision);
 
 const { app, pool, close } = createApp({
   features: {
     auth: hasAuth,
     storage: hasStorage,
-    vision: false,
+    vision: hasVision,
   },
-  extraRoutes: (expressApp) => {
+  extraRoutes: (expressApp, { pool: workerPool }) => {
     mountDataRoutes(expressApp, {
       webConfig: svc.webConfig,
       verifyTokenFn: svc.auth ? (tok) => svc.auth.verifyIdToken(tok) : null,
@@ -25,13 +28,20 @@ const { app, pool, close } = createApp({
       bucketName: svc.bucketName,
       hasStorage,
     });
+    if (vision) {
+      mountVisionRoute(expressApp, {
+        pool: workerPool,
+        genaiClient: vision.client,
+        model: vision.model,
+      });
+    }
   },
 });
 
 pool.waitReady()
   .then(() => {
     const server = app.listen(port, host, () => {
-      console.log(`Blokus Playbook server listening on http://${host}:${port} (auth=${hasAuth}, storage=${hasStorage})`);
+      console.log(`Blokus Playbook server listening on http://${host}:${port} (auth=${hasAuth}, storage=${hasStorage}, vision=${hasVision})`);
     });
     const shutdown = () => {
       server.close(() => {
