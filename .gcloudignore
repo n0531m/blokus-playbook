@@ -1,0 +1,12 @@
+.git/
+.github/
+node_modules/
+build/
+tests/
+models/
+scripts/
+*.md
+.env*
+.firebaserc
+firestore.rules
+firebase-blueprint.json

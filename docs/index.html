@@ -252,10 +252,16 @@
           <label for="ai-mode-select" class="setting-label" data-i18n="settingDepth">WebAssembly AI Depth</label>
         </div>
         <select id="ai-mode-select" class="select-input">
+          <option value="512" data-i18n="optCloud512">Cloud Ultra RL-MCTS (512 sims)</option>
           <option value="96" selected data-i18n="optDeep96">Deep RL-MCTS (96 sims)</option>
           <option value="48" data-i18n="optBal48">Balanced RL-MCTS (48 sims)</option>
           <option value="0" data-i18n="optFast0">Instant RL-MLP (Live)</option>
         </select>
+        <label class="toggle-row" style="margin-top:8px;">
+          <input type="checkbox" id="chk-cloud-ai" checked>
+          <span data-i18n="chkCloudAi">Boost deep search with Cloud Run native C++ engine</span>
+        </label>
+        <p id="cloud-ai-status" class="setting-hint" data-i18n="cloudStatusOffline">Offline / local WebAssembly only.</p>
       </div>
 
       <div class="setting-group">

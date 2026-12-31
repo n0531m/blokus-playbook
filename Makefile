@@ -9,7 +9,7 @@ EMSDK_VERSION := 3.1.74
 
 all: build
 
-build: $(BUILD)/blokus_sim $(BUILD)/piece_telemetry $(BUILD)/train_rl
+build: $(BUILD)/blokus_sim $(BUILD)/piece_telemetry $(BUILD)/train_rl $(BUILD)/coach_server_worker
 
 wasm:
 	python3 scripts/embed_weights.py
@@ -33,17 +33,22 @@ $(BUILD)/train_rl: src/train_rl.cpp src/rl_eval.hpp src/rl_agent.hpp src/blokus_
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) src/train_rl.cpp -o $@
 
+$(BUILD)/coach_server_worker: src/coach_server_worker.cpp src/wasm_coach.cpp src/rl_agent.hpp src/blokus_engine.hpp src/embedded_weights.hpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) src/coach_server_worker.cpp src/wasm_coach.cpp -o $@
+
 $(BUILD)/test_wasm_coach: tests/test_wasm_coach.cpp src/wasm_coach.cpp src/rl_agent.hpp src/blokus_engine.hpp src/embedded_weights.hpp
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_wasm_coach.cpp src/wasm_coach.cpp -o $@
 
-test: $(BUILD)/blokus_sim $(BUILD)/test_wasm_coach
+test: $(BUILD)/blokus_sim $(BUILD)/test_wasm_coach $(BUILD)/coach_server_worker
 	./$(BUILD)/blokus_sim --verify-only
 	./$(BUILD)/test_wasm_coach
 	node tests/test_vision.mjs
 	node tests/test_wasm_smoke.mjs
 	node tests/test_game_tracker.mjs
 	node tests/bench_vision.mjs --self-test
+	node tests/test_server.mjs
 	python3 scripts/wasm_build_info.py --check
 
 # Smoke-test only the shipped WASM artifact

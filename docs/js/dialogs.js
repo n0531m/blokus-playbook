@@ -86,12 +86,17 @@ export function renderSuggestionCard({ state, tr, colorName, dom }) {
   const mv = data.moves[idx];
 
   dom.moveTitleEl.textContent = tr.moveTitle(mv.pieceName, mv.size);
+  const isCloud = data.engine === 'cloud';
   if (data.searching) {
-    dom.moveEngineTagEl.textContent = tr.engineMctsProgress(data.mctsSims, data.targetSims);
+    dom.moveEngineTagEl.textContent = isCloud
+      ? tr.engineCloudMctsProgress(data.mctsSims, data.targetSims)
+      : tr.engineMctsProgress(data.mctsSims, data.targetSims);
+  } else if (data.mctsSims > 0) {
+    dom.moveEngineTagEl.textContent = isCloud
+      ? tr.engineCloudMcts(data.mctsSims, data.elapsedMs)
+      : tr.engineMcts(data.mctsSims, data.elapsedMs);
   } else {
-    dom.moveEngineTagEl.textContent = data.mctsSims > 0
-      ? tr.engineMcts(data.mctsSims, data.elapsedMs)
-      : tr.engineMlp(data.elapsedMs);
+    dom.moveEngineTagEl.textContent = tr.engineMlp(data.elapsedMs);
   }
   dom.moveEngineTagEl.classList.toggle('is-searching', !!data.searching);
 

@@ -1,5 +1,5 @@
 // Offline-first Service Worker for Blokus AR Coach PWA
-const CACHE_NAME = 'blokus-ar-v14';
+const CACHE_NAME = 'blokus-ar-v15';
 const PRECACHE_ASSETS = [
   './',
   './index.html',
@@ -47,6 +47,7 @@ self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith('/api/')) return;
 
   // Network-first for HTML/JS/CSS/WASM so updates arrive promptly; fallback to cache offline
   event.respondWith(

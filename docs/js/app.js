@@ -78,6 +78,8 @@ const dom = {
   mode2pHintEl: document.getElementById('mode-2p-hint'),
   calibStatusEl: document.getElementById('calib-status'),
   aiModeSelect: document.getElementById('ai-mode-select'),
+  chkCloudAi: document.getElementById('chk-cloud-ai'),
+  cloudAiStatus: document.getElementById('cloud-ai-status'),
   satSlider: document.getElementById('sat-slider'),
   satValueEl: document.getElementById('sat-value'),
   chkAutoTrack: document.getElementById('chk-auto-track'),
@@ -115,6 +117,10 @@ const state = {
   twoPlayerMode: loadSaved2P(),
   activePlayer: 0,        // 0=Blue, 1=Yellow, 2=Red, 3=Green
   mctsSims: 96,
+  cloudAiEnabled: (() => {
+    try { return localStorage.getItem('blokus_ar_cloud_ai') !== '0'; } catch { return true; }
+  })(),
+  cloudAvailable: false,
   satThreshold: 0.28,
   autoTrackQuad: true,
   trackManualOverride: false,
@@ -240,6 +246,10 @@ function syncDynamicLabels() {
   }
 
   dom.calibStatusEl.textContent = state.calibration ? tr.calibStatusActive : tr.calibStatusDefault;
+  if (dom.chkCloudAi) dom.chkCloudAi.checked = state.cloudAiEnabled;
+  if (dom.cloudAiStatus) {
+    dom.cloudAiStatus.textContent = state.cloudAvailable ? tr.cloudStatusReady : tr.cloudStatusOffline;
+  }
 
   document.querySelectorAll('.mode-opt').forEach((btn) => {
     const sel = (btn.dataset.setMode === '2p') === state.twoPlayerMode;
@@ -561,6 +571,10 @@ const coach = new CoachClient({
     setStatus('statusError');
     showToast(t().toastWasmError(message), true, 0);
   },
+  onCloudStatus: ({ available }) => {
+    state.cloudAvailable = Boolean(available);
+    syncDynamicLabels();
+  },
 });
 
 function requestAnalysis(useDeepSearch = true) {
@@ -583,6 +597,7 @@ function requestAnalysis(useDeepSearch = true) {
     overrideMasks: state.overrideMask,
     startCorner: -1,
     twoPlayerMode: state.twoPlayerMode,
+    localOnly: !useDeepSearch,
     context: { grid: new Uint8Array(state.grid), activePlayer: state.activePlayer, trackerEnabled },
   });
 }
@@ -1116,6 +1131,15 @@ dom.aiModeSelect.addEventListener('change', () => {
   requestAnalysis(true);
 });
 
+if (dom.chkCloudAi) {
+  dom.chkCloudAi.addEventListener('change', () => {
+    state.cloudAiEnabled = dom.chkCloudAi.checked;
+    try { localStorage.setItem('blokus_ar_cloud_ai', state.cloudAiEnabled ? '1' : '0'); } catch { /* ignore */ }
+    coach.setCloudEnabled(state.cloudAiEnabled);
+    requestAnalysis(true);
+  });
+}
+
 dom.satSlider.addEventListener('input', () => {
   state.satThreshold = Number(dom.satSlider.value);
   dom.satValueEl.textContent = state.satThreshold.toFixed(2);
@@ -1243,6 +1267,7 @@ function init() {
   applyLanguage(state.lang, false);
   resizeCanvas();
   requestAnimationFrame(renderLoop);
+  coach.setCloudEnabled(state.cloudAiEnabled);
   coach.init();
 }
 

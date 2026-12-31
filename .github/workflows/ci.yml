@@ -22,6 +22,9 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Install server dependencies
+        run: npm ci
+
       - name: Build native binaries
         run: make build
 
@@ -30,7 +33,7 @@ jobs:
           python3 scripts/embed_weights.py
           git diff --exit-code src/embedded_weights.hpp
 
-      - name: Run automated regression suite (native, vision, i18n, shipped-WASM smoke, BUILD_INFO)
+      - name: Run automated regression suite (native, vision, i18n, shipped-WASM smoke, server, BUILD_INFO)
         run: make test
 
       - name: Real-photo vision benchmark (skips when no fixtures are committed)

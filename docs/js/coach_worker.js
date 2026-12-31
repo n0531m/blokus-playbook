@@ -52,18 +52,32 @@ self.onmessage = async (event) => {
       const reqId = msg.requestId;
       currentRequestId = reqId;
       if (msg.mctsSims > 0) {
-        let first = true;
+        let first = !msg.skipFirstUpdate;
         await runProgressiveSearch(wasm, ptrs, msg, {
           yieldFn: yieldToEventLoop,
           isStale: () => currentRequestId !== reqId,
           onUpdate: (data, final) => {
+            if (msg.skipFirstUpdate && data.mctsSims === 0 && !final) return;
             self.postMessage({ type: 'result', requestId: reqId, data, elapsedMs: data.elapsedMs, final, update: !first });
             first = false;
           },
         });
       } else {
         const data = runAnalyze(wasm, ptrs, msg);
-        self.postMessage({ type: 'result', requestId: reqId, data, elapsedMs: data.elapsedMs, final: true, update: false });
+        const pendingTarget = Number(msg.pendingCloudTarget || 0);
+        if (pendingTarget > 0) {
+          data.targetSims = pendingTarget;
+          data.searching = true;
+          data.engine = 'cloud';
+        }
+        self.postMessage({
+          type: 'result',
+          requestId: reqId,
+          data,
+          elapsedMs: data.elapsedMs,
+          final: pendingTarget <= 0,
+          update: false,
+        });
       }
     }
   } catch (err) {
