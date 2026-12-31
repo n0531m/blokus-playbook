@@ -1,5 +1,5 @@
 // Offline-first Service Worker for Blokus AR Coach PWA
-const CACHE_NAME = 'blokus-ar-v15';
+const CACHE_NAME = 'blokus-ar-v16';
 const PRECACHE_ASSETS = [
   './',
   './index.html',
@@ -8,6 +8,7 @@ const PRECACHE_ASSETS = [
   './js/app.js',
   './js/ar_renderer.js',
   './js/board_tracker.js',
+  './js/cloud_auth.js',
   './js/coach_client.js',
   './js/coach_core.js',
   './js/coach_worker.js',

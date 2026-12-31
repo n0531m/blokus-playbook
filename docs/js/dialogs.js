@@ -6,19 +6,37 @@ const CALIB_STORAGE_KEY = 'blokus_ar_calib_v1';
 const MODE_STORAGE_KEY = 'blokus_ar_2p';
 
 export function installDialogInvokerFallback() {
-  if ('commandForElement' in HTMLButtonElement.prototype) return;
-  document.addEventListener('click', (e) => {
-    const btn = e.target.closest('button[commandfor][command]');
-    if (!btn) return;
-    const target = document.getElementById(btn.getAttribute('commandfor'));
-    if (!target) return;
-    const cmd = btn.getAttribute('command');
-    if (cmd === 'show-modal' && typeof target.showModal === 'function') {
-      if (!target.open) target.showModal();
-    } else if (cmd === 'close' && typeof target.close === 'function') {
-      target.close();
-    }
-  });
+  if (!('commandForElement' in HTMLButtonElement.prototype)) {
+    document.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[commandfor][command]');
+      if (!btn) return;
+      const target = document.getElementById(btn.getAttribute('commandfor'));
+      if (!target) return;
+      const cmd = btn.getAttribute('command');
+      if (cmd === 'show-modal' && typeof target.showModal === 'function') {
+        if (!target.open) target.showModal();
+      } else if (cmd === 'close' && typeof target.close === 'function') {
+        target.close();
+      }
+    });
+  }
+
+  // Fallback for browsers without <dialog closedby="any"> light-dismiss support (e.g. Safari)
+  if (!('closedBy' in HTMLDialogElement.prototype)) {
+    document.querySelectorAll('dialog[closedby="any"]').forEach((dialog) => {
+      dialog.addEventListener('click', (event) => {
+        if (event.target !== dialog) return;
+        const rect = dialog.getBoundingClientRect();
+        const inside = (
+          rect.top <= event.clientY &&
+          event.clientY <= rect.top + rect.height &&
+          rect.left <= event.clientX &&
+          event.clientX <= rect.left + rect.width
+        );
+        if (!inside) dialog.close();
+      });
+    });
+  }
 }
 
 export function loadSavedCalibration() {

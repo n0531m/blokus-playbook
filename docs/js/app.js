@@ -18,6 +18,7 @@ import {
   translateAnomaly,
 } from './i18n.js';
 import { GameTracker } from './game_tracker.js';
+import { CloudAuthClient } from './cloud_auth.js';
 import {
   MotionGate,
   QuadTracker,
@@ -58,6 +59,7 @@ const dom = {
   moveStatsEl: document.getElementById('move-stats'),
 
   colorPickerEl: document.getElementById('color-picker'),
+  btnCloud: document.getElementById('btn-cloud'),
   btnLang: document.getElementById('btn-lang'),
   btnSettings: document.getElementById('btn-settings'),
   btnCamera: document.getElementById('btn-camera'),
@@ -72,6 +74,16 @@ const dom = {
 
   piecesDialog: document.getElementById('pieces-dialog'),
   settingsDialog: document.getElementById('settings-dialog'),
+  cloudDialog: document.getElementById('cloud-dialog'),
+  cloudUserStatus: document.getElementById('cloud-user-status'),
+  btnCloudSignIn: document.getElementById('btn-cloud-signin'),
+  btnCloudSignOut: document.getElementById('btn-cloud-signout'),
+  cloudOpenBrowser: document.getElementById('cloud-open-browser'),
+  saveGameTitle: document.getElementById('save-game-title'),
+  btnSaveGame: document.getElementById('btn-save-game'),
+  btnShareBoard: document.getElementById('btn-share-board'),
+  savedGamesList: document.getElementById('saved-games-list'),
+  btnUploadFixture: document.getElementById('btn-upload-fixture'),
   piecesGridEl: document.getElementById('pieces-grid'),
   piecesSubtitleEl: document.getElementById('pieces-subtitle'),
 
@@ -318,6 +330,8 @@ function applyLanguage(lang, persist = true) {
   dom.btnLang.textContent = tr.langToggleLabel;
   dom.btnLang.setAttribute('aria-label', tr.langToggleAria);
   dom.btnSettings.setAttribute('aria-label', tr.settingsAria);
+  if (dom.btnCloud) dom.btnCloud.setAttribute('aria-label', tr.cloudAria);
+  if (dom.saveGameTitle) dom.saveGameTitle.placeholder = tr.cloudSavePlaceholder;
   dom.colorPickerEl.setAttribute('aria-label', tr.colorPickerAria);
   dom.btnUndoMove.setAttribute('aria-label', tr.undoAria);
   const playbookLink = document.getElementById('link-playbook');
@@ -527,8 +541,30 @@ function autoSnapBoardQuad(silentIfFail = false) {
   return true;
 }
 
+const cloudAuth = new CloudAuthClient({
+  onUserChange: (user) => {
+    syncCloudUserUI(user);
+    if (user && dom.cloudDialog?.open) refreshSavedGames();
+  },
+});
+
 const coach = new CoachClient({
-  onReady: () => {
+  onReady: async () => {
+    const shareId = new URLSearchParams(window.location.search).get('share');
+    if (shareId && /^[a-zA-Z0-9_-]{8,32}$/.test(shareId)) {
+      try {
+        const res = await fetch(`/api/shares/${encodeURIComponent(shareId)}`);
+        if (res.ok) {
+          const shared = await res.json();
+          if (applyBoardSnapshot(shared)) {
+            showToast(t().toastShareLoaded(shared.title || ''), false, 3800);
+            return;
+          }
+        }
+      } catch {
+        // Fallback silently to demo mode offline
+      }
+    }
     switchToDemoMode();
     showToast(t().toastInit, false, 4500);
   },
@@ -571,8 +607,10 @@ const coach = new CoachClient({
     setStatus('statusError');
     showToast(t().toastWasmError(message), true, 0);
   },
-  onCloudStatus: ({ available }) => {
+  onCloudStatus: ({ available, features }) => {
     state.cloudAvailable = Boolean(available);
+    if (dom.btnCloud) dom.btnCloud.hidden = !features?.auth;
+    if (dom.btnUploadFixture) dom.btnUploadFixture.hidden = !features?.storage;
     syncDynamicLabels();
   },
 });
@@ -1256,6 +1294,234 @@ document.getElementById('btn-export-fixture').addEventListener('click', () => {
     downloadBlob(new Blob([`${JSON.stringify(meta, null, 2)}\n`], { type: 'application/json' }), `${name}.json`);
     showToast(t().toastFixtureSaved(name), false, 4200);
   }, 'image/png');
+});
+
+// ---- Cloud Saves, Sharing & Fixture Upload (optional; active only on Cloud Run) ----
+function gridToStr(grid) {
+  let out = '';
+  for (let i = 0; i < 400; i++) out += FIXTURE_CHARS[grid[i]] ?? '.';
+  return out;
+}
+
+function strToGrid(str) {
+  if (typeof str !== 'string' || str.length !== 400) return null;
+  const g = new Uint8Array(400);
+  for (let i = 0; i < 400; i++) {
+    const idx = FIXTURE_CHARS.indexOf(str[i]);
+    if (idx < 0) return null;
+    g[i] = idx;
+  }
+  return g;
+}
+
+function applyBoardSnapshot(snap) {
+  const g = strToGrid(snap?.grid);
+  if (!g) return false;
+  state.sourceMode = 'demo';
+  state.isFrozen = false;
+  state.grid = g;
+  state.twoPlayerMode = Boolean(snap.twoPlayerMode);
+  save2P(state.twoPlayerMode);
+  state.activePlayer = Number.isInteger(snap.activePlayer) ? snap.activePlayer : 0;
+  resetTransientState({ clearProbs: true, clearOverrides: true });
+  state.tracker.reset(state.grid);
+  syncUndoButton();
+  setStatus('statusDemo');
+  setActivePlayer(state.activePlayer, { analyze: false });
+  requestAnalysis(true);
+  return true;
+}
+
+function syncCloudUserUI(user) {
+  const tr = t();
+  if (!dom.cloudUserStatus) return;
+  if (user) {
+    dom.cloudUserStatus.textContent = tr.cloudSignedInAs(user.displayName || user.email || user.uid);
+    dom.btnCloudSignIn.hidden = true;
+    dom.btnCloudSignOut.hidden = false;
+    dom.cloudOpenBrowser.hidden = true;
+  } else {
+    dom.cloudUserStatus.textContent = tr.cloudSignedOut;
+    dom.btnCloudSignIn.hidden = false;
+    dom.btnCloudSignOut.hidden = true;
+    dom.cloudOpenBrowser.hidden = !cloudAuth.needsStandaloneLink;
+    dom.cloudOpenBrowser.href = window.location.href;
+  }
+}
+
+async function refreshSavedGames() {
+  if (!dom.savedGamesList) return;
+  const tr = t();
+  if (!cloudAuth.user) {
+    dom.savedGamesList.innerHTML = '';
+    const p = document.createElement('p');
+    p.className = 'setting-hint';
+    p.textContent = tr.cloudNoGames;
+    dom.savedGamesList.appendChild(p);
+    return;
+  }
+  try {
+    const { games } = await cloudAuth.apiFetch('/api/games');
+    dom.savedGamesList.innerHTML = '';
+    if (!games || games.length === 0) {
+      const p = document.createElement('p');
+      p.className = 'setting-hint';
+      p.textContent = tr.cloudNoGames;
+      dom.savedGamesList.appendChild(p);
+      return;
+    }
+    for (const g of games) {
+      const row = document.createElement('div');
+      row.className = 'saved-game-item';
+      const meta = document.createElement('div');
+      meta.className = 'saved-game-meta';
+      const titleEl = document.createElement('div');
+      titleEl.className = 'saved-game-title';
+      titleEl.textContent = g.title;
+      const subEl = document.createElement('div');
+      subEl.className = 'saved-game-sub';
+      subEl.textContent = `${colorName(g.activePlayer)}${g.twoPlayerMode ? ' · 2P' : ' · 4P'}`;
+      meta.append(titleEl, subEl);
+
+      const actions = document.createElement('div');
+      actions.className = 'saved-game-actions';
+      const loadBtn = document.createElement('button');
+      loadBtn.type = 'button';
+      loadBtn.className = 'secondary-btn';
+      loadBtn.textContent = tr.btnLoadGame;
+      loadBtn.addEventListener('click', () => {
+        if (applyBoardSnapshot(g)) {
+          dom.cloudDialog.close();
+          showToast(t().toastGameLoaded(g.title), false, 2800);
+        }
+      });
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'secondary-btn danger-btn';
+      delBtn.textContent = tr.btnDeleteGame;
+      delBtn.addEventListener('click', async () => {
+        try {
+          await cloudAuth.apiFetch(`/api/games/${encodeURIComponent(g.id)}`, { method: 'DELETE' });
+          showToast(t().toastGameDeleted, false, 2400);
+          refreshSavedGames();
+        } catch (err) {
+          showToast(t().toastShareFailed(err?.message || String(err)), true, 3600);
+        }
+      });
+      actions.append(loadBtn, delBtn);
+      row.append(meta, actions);
+      dom.savedGamesList.appendChild(row);
+    }
+  } catch (err) {
+    showToast(t().toastShareFailed(err?.message || String(err)), true, 3600);
+  }
+}
+
+dom.btnCloud?.addEventListener('click', () => {
+  cloudAuth.ensureInitialized().then(() => {
+    syncCloudUserUI(cloudAuth.user);
+    if (cloudAuth.user) refreshSavedGames();
+  }).catch(() => {});
+});
+
+dom.btnCloudSignIn?.addEventListener('click', async () => {
+  try {
+    await cloudAuth.signIn();
+    syncCloudUserUI(cloudAuth.user);
+    if (cloudAuth.user) refreshSavedGames();
+  } catch (err) {
+    syncCloudUserUI(cloudAuth.user);
+    showToast(t().toastShareFailed(err?.message || String(err)), true, 4000);
+  }
+});
+
+dom.btnCloudSignOut?.addEventListener('click', async () => {
+  await cloudAuth.signOut();
+  syncCloudUserUI(null);
+  refreshSavedGames();
+});
+
+dom.btnSaveGame?.addEventListener('click', async () => {
+  const title = (dom.saveGameTitle?.value || '').trim() || `Blokus ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`;
+  const moveHistory = state.tracker.history
+    .filter((h) => h.move)
+    .slice(-120)
+    .map((h) => ({ player: h.move.player, pieceName: h.move.pieceName || '?', legal: Boolean(h.move.legal) }));
+  try {
+    await cloudAuth.apiFetch('/api/games', {
+      method: 'POST',
+      body: {
+        title: title.slice(0, 120),
+        grid: gridToStr(state.grid),
+        activePlayer: state.activePlayer,
+        twoPlayerMode: state.twoPlayerMode,
+        moveHistory,
+      },
+    });
+    if (dom.saveGameTitle) dom.saveGameTitle.value = '';
+    showToast(t().toastGameSaved(title), false, 3000);
+    refreshSavedGames();
+  } catch (err) {
+    syncCloudUserUI(cloudAuth.user);
+    showToast(t().toastShareFailed(err?.message || String(err)), true, 4000);
+  }
+});
+
+dom.btnShareBoard?.addEventListener('click', async () => {
+  const title = (dom.saveGameTitle?.value || '').trim() || 'Shared Blokus Board';
+  try {
+    const res = await cloudAuth.apiFetch('/api/shares', {
+      method: 'POST',
+      body: {
+        title: title.slice(0, 120),
+        grid: gridToStr(state.grid),
+        activePlayer: state.activePlayer,
+        twoPlayerMode: state.twoPlayerMode,
+      },
+    });
+    const url = `${window.location.origin}/?share=${encodeURIComponent(res.shareId)}`;
+    await navigator.clipboard?.writeText(url).catch(() => {});
+    showToast(t().toastShareCopied, false, 3200);
+  } catch (err) {
+    syncCloudUserUI(cloudAuth.user);
+    showToast(t().toastShareFailed(err?.message || String(err)), true, 4000);
+  }
+});
+
+dom.btnUploadFixture?.addEventListener('click', () => {
+  const sampled = state.sourceMode !== 'demo' && state.quad ? drawMediaToSampleCanvas(1280) : null;
+  if (!sampled) {
+    showToast(t().toastFixtureNoMedia, true, 3200);
+    return;
+  }
+  const { sw, sh, cover } = sampled;
+  const corners = state.quad.map((pt) => ({
+    x: Math.round((((pt.x - cover.ox) / cover.drawW) * sw) * 10) / 10,
+    y: Math.round((((pt.y - cover.oy) / cover.drawH) * sh) * 10) / 10,
+  }));
+  const rows = [];
+  for (let r = 0; r < 20; r++) {
+    let line = '';
+    for (let c = 0; c < 20; c++) line += FIXTURE_CHARS[state.grid[r * 20 + c]] ?? '.';
+    rows.push(line);
+  }
+  const imageBase64 = sampleCanvas.toDataURL('image/png');
+  cloudAuth.apiFetch('/api/fixtures', {
+    method: 'POST',
+    body: {
+      imageBase64,
+      corners,
+      grid: rows,
+      satThreshold: state.satThreshold,
+      source: state.sourceMode,
+      note: '',
+    },
+  }).then((res) => {
+    showToast(t().toastFixtureUploaded(res.id), false, 4000);
+  }).catch((err) => {
+    syncCloudUserUI(cloudAuth.user);
+    showToast(t().toastFixtureUploadFailed(err?.message || String(err)), true, 4500);
+  });
 });
 
 window.addEventListener('resize', resizeCanvas);

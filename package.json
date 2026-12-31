@@ -12,6 +12,8 @@
     "test:server": "node tests/test_server.mjs"
   },
   "dependencies": {
-    "express": "^5.1.0"
+    "@google-cloud/storage": "^9.1.0",
+    "express": "^5.1.0",
+    "firebase-admin": "^14.7.0"
   }
 }

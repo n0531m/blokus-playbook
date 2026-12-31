@@ -183,3 +183,154 @@ try {
   server.close();
   close();
 }
+
+// ---- Phase 2: Auth, saved games, shareable boards (ownerId stripped), and fixture upload ----
+{
+  const { mountDataRoutes } = await import('../server/routes_data.mjs');
+  const games = new Map();
+  const shares = new Map();
+  const fixtures = new Map();
+  let seq = 1;
+  const mockStore = {
+    async listGames(uid) {
+      return [...games.values()].filter((g) => g.ownerId === uid);
+    },
+    async countGames(uid) {
+      return [...games.values()].filter((g) => g.ownerId === uid).length;
+    },
+    async createGame(uid, payload) {
+      const id = `g${seq++}`;
+      const rec = { id, ownerId: uid, ...payload, createdAt: '2026-12-31T00:00:00Z', updatedAt: '2026-12-31T00:00:00Z' };
+      games.set(id, rec);
+      return rec;
+    },
+    async getGame(id) {
+      return games.get(id) || null;
+    },
+    async deleteGame(id) {
+      games.delete(id);
+    },
+    async createShare(uid, payload) {
+      const shareId = `share_${seq++}abc`;
+      const rec = { shareId, ownerId: uid, ...payload, createdAt: '2026-12-31T00:00:00Z' };
+      shares.set(shareId, rec);
+      return { shareId, ...payload, createdAt: rec.createdAt };
+    },
+    async getShare(shareId) {
+      const r = shares.get(shareId);
+      return r ? { ...r } : null;
+    },
+    async saveFixture(uid, payload) {
+      const id = `fix_${seq++}`;
+      fixtures.set(id, { id, ownerId: uid, byteLen: payload.imgBuf.length, mime: payload.fmt.mime });
+      return { id, gcsUri: `gs://mock-bucket/${uid}/${id}.${payload.fmt.ext}` };
+    },
+  };
+  const mockWebConfig = { apiKey: 'test', projectId: 'test-proj', appId: '1:1:web:1', firestoreDatabaseId: 'test-db' };
+  const p2 = createApp({
+    workerPoolSize: 1,
+    features: { auth: true, storage: true },
+    extraRoutes: (a) => mountDataRoutes(a, {
+      webConfig: mockWebConfig,
+      store: mockStore,
+      hasStorage: true,
+      verifyTokenFn: async (tok) => {
+        if (tok === 'tok-alice') return { uid: 'alice', email: 'alice@example.com' };
+        if (tok === 'tok-bob') return { uid: 'bob', email: 'bob@example.com' };
+        throw new Error('bad token');
+      },
+    }),
+  });
+  await p2.pool.waitReady();
+  const s2 = p2.app.listen(0, '127.0.0.1');
+  await new Promise((r) => s2.once('listening', r));
+  const u2 = `http://127.0.0.1:${s2.address().port}`;
+  try {
+    const cfgRes = await fetch(`${u2}/api/config`);
+    assert.equal(cfgRes.status, 200);
+    assert.equal((await cfgRes.json()).projectId, 'test-proj');
+
+    // Unauthenticated games access -> 401
+    assert.equal((await fetch(`${u2}/api/games`)).status, 401);
+
+    const gridStr = '.'.repeat(400);
+    // Bad grid -> 400
+    const badGame = await fetch(`${u2}/api/games`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-alice' },
+      body: JSON.stringify({ title: 'Bad', grid: 'short', activePlayer: 0 }),
+    });
+    assert.equal(badGame.status, 400);
+
+    // Create + list game
+    const createRes = await fetch(`${u2}/api/games`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-alice' },
+      body: JSON.stringify({ title: 'Alice Game', grid: gridStr, activePlayer: 1, twoPlayerMode: false, moveHistory: [{ player: 0, pieceName: 'F5', legal: true }] }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = await createRes.json();
+    const listRes = await fetch(`${u2}/api/games`, { headers: { Authorization: 'Bearer tok-alice' } });
+    assert.equal(listRes.status, 200);
+    assert.equal((await listRes.json()).games.length, 1);
+
+    // Wrong owner delete -> 403; owner delete -> 200
+    assert.equal((await fetch(`${u2}/api/games/${created.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer tok-bob' },
+    })).status, 403);
+    assert.equal((await fetch(`${u2}/api/games/${created.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer tok-alice' },
+    })).status, 200);
+
+    // Share board -> public GET strips ownerId
+    const shRes = await fetch(`${u2}/api/shares`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-alice' },
+      body: JSON.stringify({ title: 'Shared', grid: gridStr, activePlayer: 2, twoPlayerMode: true }),
+    });
+    assert.equal(shRes.status, 201);
+    const { shareId } = await shRes.json();
+    const pubRes = await fetch(`${u2}/api/shares/${shareId}`);
+    assert.equal(pubRes.status, 200);
+    const pubJson = await pubRes.json();
+    assert.equal(pubJson.title, 'Shared');
+    assert.equal('ownerId' in pubJson, false, 'Public share response must strip ownerId');
+
+    // Fixtures: 401 unauth, 400 non-image magic bytes, 413 oversized, 201 valid PNG
+    const validPngB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]).toString('base64');
+    const fixPayload = {
+      imageBase64: validPngB64,
+      corners: [{ x: 10, y: 10 }, { x: 100, y: 10 }, { x: 100, y: 100 }, { x: 10, y: 100 }],
+      grid: Array(20).fill('.'.repeat(20)),
+      satThreshold: 0.28,
+      source: 'photo',
+      note: 'test fixture',
+    };
+    assert.equal((await fetch(`${u2}/api/fixtures`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(fixPayload),
+    })).status, 401);
+    assert.equal((await fetch(`${u2}/api/fixtures`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-alice' },
+      body: JSON.stringify({ ...fixPayload, imageBase64: Buffer.from('not-an-image').toString('base64') }),
+    })).status, 400);
+    assert.equal((await fetch(`${u2}/api/fixtures`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-alice' },
+      body: JSON.stringify({ ...fixPayload, imageBase64: Buffer.alloc(4 * 1024 * 1024 + 16, 0x89).toString('base64') }),
+    })).status, 413);
+    const fixOk = await fetch(`${u2}/api/fixtures`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-alice' },
+      body: JSON.stringify(fixPayload),
+    });
+    assert.equal(fixOk.status, 201);
+    console.log('[PASS] Phase 2 data routes tests passed (config, auth 401/403, games CRUD, share strip, fixtures magic-bytes/413).');
+  } finally {
+    s2.closeAllConnections?.();
+    s2.close();
+    p2.close();
+  }
+}

@@ -1,15 +1,37 @@
 // Cloud Run HTTP entrypoint for Blokus AR Coach.
 import { createApp } from './app.mjs';
+import { initCloudServices } from './firebase.mjs';
+import { mountDataRoutes } from './routes_data.mjs';
 
 const port = Number(process.env.PORT || 8080);
 const host = '0.0.0.0';
 
-const { app, pool, close } = createApp();
+const svc = initCloudServices();
+const hasAuth = Boolean(svc.auth && svc.webConfig);
+const hasStorage = Boolean(svc.db && svc.bucket);
+
+const { app, pool, close } = createApp({
+  features: {
+    auth: hasAuth,
+    storage: hasStorage,
+    vision: false,
+  },
+  extraRoutes: (expressApp) => {
+    mountDataRoutes(expressApp, {
+      webConfig: svc.webConfig,
+      verifyTokenFn: svc.auth ? (tok) => svc.auth.verifyIdToken(tok) : null,
+      db: svc.db,
+      bucket: svc.bucket,
+      bucketName: svc.bucketName,
+      hasStorage,
+    });
+  },
+});
 
 pool.waitReady()
   .then(() => {
     const server = app.listen(port, host, () => {
-      console.log(`Blokus Playbook server listening on http://${host}:${port}`);
+      console.log(`Blokus Playbook server listening on http://${host}:${port} (auth=${hasAuth}, storage=${hasStorage})`);
     });
     const shutdown = () => {
       server.close(() => {

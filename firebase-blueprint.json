@@ -1,0 +1,146 @@
+{
+  "entities": {
+    "Game": {
+      "title": "Saved Game",
+      "description": "A user-owned Blokus board snapshot and move history.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner (immutable).",
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "description": "User-supplied label for the saved board.",
+          "maxLength": 120
+        },
+        "grid": {
+          "type": "string",
+          "description": "Flattened 20x20 Blokus grid using . B Y R G characters.",
+          "maxLength": 400,
+          "pattern": "^[.BYRG]{400}$"
+        },
+        "activePlayer": {
+          "type": "integer",
+          "description": "Active seat index (0=Blue, 1=Yellow, 2=Red, 3=Green)."
+        },
+        "twoPlayerMode": {
+          "type": "boolean",
+          "description": "Whether 2-player team rules are active."
+        },
+        "moveHistory": {
+          "type": "array",
+          "description": "Up to 120 compact move entries ({player, pieceName, legal})."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation timestamp (immutable)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last modification timestamp."
+        }
+      },
+      "required": ["ownerId", "title", "grid", "activePlayer", "twoPlayerMode", "moveHistory", "createdAt", "updatedAt"]
+    },
+    "SharedBoard": {
+      "title": "Shared Board",
+      "description": "Read-only board snapshot exposed publicly only via Cloud Run GET /api/shares/:shareId (strips ownerId).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the creator (immutable; stripped by backend API).",
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "description": "Optional label for the shared position.",
+          "maxLength": 120
+        },
+        "grid": {
+          "type": "string",
+          "description": "Flattened 20x20 Blokus grid using . B Y R G characters.",
+          "maxLength": 400,
+          "pattern": "^[.BYRG]{400}$"
+        },
+        "activePlayer": {
+          "type": "integer",
+          "description": "Active seat index (0..3)."
+        },
+        "twoPlayerMode": {
+          "type": "boolean",
+          "description": "Whether 2-player team rules are active."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation timestamp (immutable)."
+        }
+      },
+      "required": ["ownerId", "title", "grid", "activePlayer", "twoPlayerMode", "createdAt"]
+    },
+    "Fixture": {
+      "title": "Vision Benchmark Fixture",
+      "description": "Real-photo vision benchmark metadata written by Cloud Run Admin SDK after image validation.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the uploader (immutable).",
+          "maxLength": 128
+        },
+        "gcsUri": {
+          "type": "string",
+          "description": "Private Cloud Storage URI (gs://...) of the uploaded PNG/JPEG photo.",
+          "maxLength": 512
+        },
+        "corners": {
+          "type": "array",
+          "description": "Four board corner points [{x, y}] in image pixel coordinates (TL, TR, BR, BL)."
+        },
+        "grid": {
+          "type": "array",
+          "description": "20 rows of 20-character strings using . B Y R G."
+        },
+        "satThreshold": {
+          "type": "number",
+          "description": "Saturation threshold used when labelling."
+        },
+        "source": {
+          "type": "string",
+          "description": "Input source (camera or photo).",
+          "maxLength": 20
+        },
+        "note": {
+          "type": "string",
+          "description": "Optional user description of lighting/camera conditions.",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Upload timestamp (immutable)."
+        }
+      },
+      "required": ["ownerId", "gcsUri", "corners", "grid", "satThreshold", "source", "note", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/games/{gameId}": {
+      "schema": "Game",
+      "description": "Private saved games scoped strictly to ownerId."
+    },
+    "/sharedBoards/{shareId}": {
+      "schema": "SharedBoard",
+      "description": "Shareable board snapshots; owner-only in Firestore, unguessable-ID public read mediated by Cloud Run."
+    },
+    "/fixtures/{fixtureId}": {
+      "schema": "Fixture",
+      "description": "Vision benchmark fixture metadata; server-written via Admin SDK, owner-read-only in Firestore."
+    }
+  }
+}

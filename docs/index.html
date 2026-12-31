@@ -46,6 +46,11 @@
       </div>
 
       <div class="top-actions">
+        <button type="button" id="btn-cloud" class="icon-btn" commandfor="cloud-dialog" command="show-modal" aria-label="Cloud saves and account" hidden>
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"></path>
+          </svg>
+        </button>
         <button type="button" id="btn-lang" class="lang-btn" aria-label="Switch language to Japanese">JA</button>
         <button type="button" id="btn-settings" class="icon-btn" commandfor="settings-dialog" command="show-modal" aria-label="Camera and calibration settings">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -175,7 +180,7 @@
   <input type="file" id="spread-pieces-input" accept="image/*" capture="environment" hidden>
 
   <!-- Native Modal Dialog: Pieces Inventory -->
-  <dialog id="pieces-dialog" class="sheet-dialog" aria-labelledby="pieces-dialog-title">
+  <dialog id="pieces-dialog" class="sheet-dialog" closedby="any" aria-labelledby="pieces-dialog-title">
     <div class="dialog-header">
       <div>
         <h2 id="pieces-dialog-title" data-i18n="piecesTitle">Your Remaining Pieces</h2>
@@ -206,7 +211,7 @@
   </dialog>
 
   <!-- Native Modal Dialog: Camera, Source, Language, Mode & AI Settings -->
-  <dialog id="settings-dialog" class="sheet-dialog" aria-labelledby="settings-dialog-title">
+  <dialog id="settings-dialog" class="sheet-dialog" closedby="any" aria-labelledby="settings-dialog-title">
     <div class="dialog-header">
       <div>
         <h2 id="settings-dialog-title" data-i18n="settingsTitle">AR &amp; Engine Settings</h2>
@@ -312,7 +317,10 @@
 
       <div class="setting-group">
         <span class="setting-label" data-i18n="settingFixture">Vision Benchmark</span>
-        <button type="button" id="btn-export-fixture" class="secondary-btn" data-i18n="btnExportFixture">Save Test Fixture</button>
+        <div class="cloud-inline-row">
+          <button type="button" id="btn-export-fixture" class="secondary-btn" data-i18n="btnExportFixture">Save Test Fixture</button>
+          <button type="button" id="btn-upload-fixture" class="secondary-btn" data-i18n="btnUploadFixture" hidden>Submit Test Fixture to Cloud</button>
+        </div>
         <p class="setting-hint" data-i18n="settingFixtureHint">Fix any misread cells in Edit mode first, then save the photo, corners and corrected grid for tests/fixtures/photos/.</p>
       </div>
     </div>
@@ -320,6 +328,53 @@
     <div class="dialog-footer">
       <a id="link-playbook" class="link-btn" href="https://github.com/n0531m/blokus-playbook/blob/main/PLAYBOOK.md" target="_blank" rel="noopener" data-i18n="linkPlaybook">Read Playbook</a>
       <button type="button" class="primary-btn" commandfor="settings-dialog" command="close" data-i18n="btnClose">Close</button>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Dialog: Cloud Saves & Share -->
+  <dialog id="cloud-dialog" class="sheet-dialog" closedby="any" aria-labelledby="cloud-dialog-title">
+    <div class="dialog-header">
+      <div>
+        <h2 id="cloud-dialog-title" data-i18n="cloudTitle">Cloud Saves &amp; Share</h2>
+        <p class="dialog-sub" data-i18n="cloudSub">Optional Google Sign-In for saved games, share links, and benchmark uploads.</p>
+      </div>
+      <button type="button" class="icon-btn" commandfor="cloud-dialog" command="close" aria-label="Close dialog">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
+    </div>
+    <div class="settings-body">
+      <div class="setting-group">
+        <div class="cloud-account-row">
+          <span id="cloud-user-status" class="setting-hint" data-i18n="cloudSignedOut">Not signed in.</span>
+          <div class="cloud-inline-row">
+            <button type="button" id="btn-cloud-signin" class="primary-btn" data-i18n="btnSignIn">Sign in with Google</button>
+            <button type="button" id="btn-cloud-signout" class="secondary-btn" data-i18n="btnSignOut" hidden>Sign Out</button>
+          </div>
+        </div>
+        <a id="cloud-open-browser" class="link-btn" href="#" target="_blank" rel="noopener noreferrer" data-i18n="cloudOpenBrowser" hidden>Open in Browser to Sign In</a>
+      </div>
+
+      <div class="setting-group">
+        <label for="save-game-title" class="setting-label" data-i18n="cloudSaveTitleLabel">Board Name</label>
+        <input type="text" id="save-game-title" class="text-input" maxlength="120" placeholder="e.g. Friday night mid-game">
+        <div class="cloud-inline-row">
+          <button type="button" id="btn-save-game" class="primary-btn" data-i18n="btnSaveGame">Save Game</button>
+          <button type="button" id="btn-share-board" class="secondary-btn" data-i18n="btnShareBoard">Copy Share Link</button>
+        </div>
+      </div>
+
+      <div class="setting-group">
+        <span class="setting-label" data-i18n="cloudSavedGamesHeading">Saved Games</span>
+        <div id="saved-games-list" class="saved-games-list">
+          <p class="setting-hint" data-i18n="cloudNoGames">No saved games yet.</p>
+        </div>
+      </div>
+    </div>
+    <div class="dialog-footer">
+      <button type="button" class="primary-btn" commandfor="cloud-dialog" command="close" data-i18n="btnClose">Close</button>
     </div>
   </dialog>
 

@@ -19,9 +19,9 @@ RUN npm ci --omit=dev && npm cache clean --force
 
 COPY server/ ./server/
 COPY docs/ ./docs/
+COPY firebase-applet-config.json ./
 COPY --from=builder /src/build/coach_server_worker ./build/coach_server_worker
 
-# Optional public Firebase web config (copied only when present via Cloud Build context)
 USER node
 EXPOSE 8080
 CMD ["node", "server/index.mjs"]
